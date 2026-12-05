@@ -1245,6 +1245,47 @@
       font-weight: 600;
     }
 
+    .obra-rating-badge {
+      position: absolute;
+      bottom: 8px;
+      left: 8px;
+      background: rgba(15, 12, 24, 0.88);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fbbf24;
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .rating-quick-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+
+    .rating-chip {
+      background: var(--bg-pill);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 8px;
+      padding: 4px 8px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .rating-chip:hover,
+    .rating-chip.active {
+      border-color: var(--amber);
+      color: var(--text-main);
+      background: var(--bg-card-hover);
+    }
+
   </style>
 </head>
 <body>
@@ -1348,6 +1389,7 @@
           <option value="za">Nome Z–A</option>
           <option value="capitulos">Mais capítulos</option>
           <option value="perto-fim">Perto de terminar</option>
+          <option value="nota">Melhor avaliadas (0–10)</option>
           <option value="favoritas">Favoritas</option>
         </select>
       </div>
@@ -1409,15 +1451,21 @@
           </div>
         </div>
 
-        <div class="field">
-          <label>Status</label>
-          <select id="obra-status">
-            <option value="Quero ler">Quero ler</option>
-            <option value="Lendo">Lendo</option>
-            <option value="Concluída">Concluída</option>
-            <option value="Em espera">Em espera</option>
-            <option value="Dropada">Dropada</option>
-          </select>
+        <div class="field-row">
+          <div class="field">
+            <label>Status</label>
+            <select id="obra-status">
+              <option value="Quero ler">Quero ler</option>
+              <option value="Lendo">Lendo</option>
+              <option value="Concluída">Concluída</option>
+              <option value="Em espera">Em espera</option>
+              <option value="Dropada">Dropada</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Nota (0 a 10)</label>
+            <input type="number" id="obra-nota" min="0" max="10" step="0.5" placeholder="Ex.: 9.5" />
+          </div>
         </div>
 
         <!-- 2 ou mais links de scans -->
@@ -1460,9 +1508,18 @@
         </div>
       </div>
 
-      <div class="field">
-        <label>Total de capítulos da obra</label>
-        <input type="number" id="detail-cap-total" min="0" placeholder="0" />
+      <div class="field-row">
+        <div class="field">
+          <label>Total de capítulos da obra</label>
+          <input type="number" id="detail-cap-total" min="0" placeholder="0" />
+        </div>
+        <div class="field">
+          <label>Sua avaliação (0 a 10)</label>
+          <input type="number" id="detail-nota" min="0" max="10" step="0.5" placeholder="Sem nota" />
+        </div>
+      </div>
+      <div class="field" style="margin-top:-6px;">
+        <div class="rating-quick-row" id="detail-rating-chips"></div>
       </div>
 
       <div class="field">
@@ -1640,12 +1697,12 @@
       <p id="read-choice-subtitle" style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;"></p>
 
       <div class="field" style="margin-bottom:10px;">
-        <label style="margin-bottom:6px;">Escolha a scan e como deseja abrir</label>
+        <label style="margin-bottom:6px;">1. Selecione a scan</label>
         <div class="browser-choice-list" id="read-scan-options"></div>
       </div>
 
       <div class="field" style="margin-bottom:10px;">
-        <label style="margin-bottom:6px;">Dica para abrir em outro navegador no celular/PC</label>
+        <label style="margin-bottom:6px;">2. Escolha o navegador ou ação</label>
         <div class="browser-choice-list" id="read-browser-helpers"></div>
       </div>
 
@@ -1998,6 +2055,13 @@
       if (sortMode === "az") list.sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
       else if (sortMode === "za") list.sort((a, b) => b.nome.localeCompare(a.nome, "pt-BR"));
       else if (sortMode === "capitulos") list.sort((a, b) => (b.capituloLido || 0) - (a.capituloLido || 0));
+      else if (sortMode === "nota") {
+        list.sort((a, b) => {
+          const nA = (a.nota !== null && a.nota !== undefined && a.nota !== "") ? Number(a.nota) : -1;
+          const nB = (b.nota !== null && b.nota !== undefined && b.nota !== "") ? Number(b.nota) : -1;
+          return nB - nA;
+        });
+      }
       else if (sortMode === "favoritas") list.sort((a, b) => Number(!!b.favorita) - Number(!!a.favorita));
       else if (sortMode === "perto-fim") {
         list.sort((a, b) => {
@@ -2114,6 +2178,7 @@
               : `<span class="obra-cover-placeholder">📖</span>`}
             <span class="obra-status-tag">${obra.status || "Quero ler"}</span>
             <button type="button" class="obra-fav-btn" title="Favoritar">${obra.favorita ? "★" : "☆"}</button>
+            ${(obra.nota !== null && obra.nota !== undefined && obra.nota !== "") ? `<span class="obra-rating-badge">⭐ ${Number(obra.nota)}/10</span>` : ""}
           </div>
           <div class="obra-body">
             <div class="obra-title">${obra.nome}</div>
@@ -2298,6 +2363,13 @@
       rows.appendChild(row);
     }
 
+    function parseNotaValue(raw) {
+      if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+      const num = Number(String(raw).replace(",", "."));
+      if (Number.isNaN(num)) return null;
+      return Math.min(10, Math.max(0, Math.round(num * 10) / 10));
+    }
+
     function openObraModal(obra = null) {
       document.getElementById("modal-obra-title").textContent = obra ? "Editar obra" : "Adicionar nova obra";
       document.getElementById("obra-id").value = obra ? obra.id : "";
@@ -2305,6 +2377,7 @@
       document.getElementById("obra-cap-lido").value = obra ? (obra.capituloLido || "") : "";
       document.getElementById("obra-cap-total").value = obra ? (obra.totalCapitulos || "") : "";
       document.getElementById("obra-status").value = obra ? (obra.status || "Quero ler") : "Quero ler";
+      document.getElementById("obra-nota").value = (obra && obra.nota !== null && obra.nota !== undefined && obra.nota !== "") ? obra.nota : "";
       document.getElementById("obra-capa-file").value = "";
 
       tempCoverData = obra ? (obra.capa || "") : "";
@@ -2366,6 +2439,7 @@
         scans: scanRows,
         capa,
         status: document.getElementById("obra-status").value,
+        nota: parseNotaValue(document.getElementById("obra-nota").value),
         capituloLido: Number(document.getElementById("obra-cap-lido").value) || 0,
         totalCapitulos: Number(document.getElementById("obra-cap-total").value) || 0,
         favorita: existing ? !!existing.favorita : false,
@@ -2396,11 +2470,38 @@
       const coverBox = document.getElementById("detail-cover");
       coverBox.innerHTML = obra.capa ? `<img src="${obra.capa}" alt="${obra.nome}" />` : "📖";
       document.getElementById("detail-title").textContent = obra.nome;
+      const notaLabel = (obra.nota !== null && obra.nota !== undefined && obra.nota !== "") ? ` • ⭐ ${obra.nota}/10` : "";
       document.getElementById("detail-badges").textContent =
-        `${obra.status || "Quero ler"}${(obra.categorias || []).length ? " • " + obra.categorias.join(", ") : ""}`;
+        `${obra.status || "Quero ler"}${notaLabel}${(obra.categorias || []).length ? " • " + obra.categorias.join(", ") : ""}`;
 
       document.getElementById("detail-cap-lido").value = Number(obra.capituloLido) || 0;
       document.getElementById("detail-cap-total").value = Number(obra.totalCapitulos) || 0;
+      const detailNotaInput = document.getElementById("detail-nota");
+      detailNotaInput.value = (obra.nota !== null && obra.nota !== undefined && obra.nota !== "") ? obra.nota : "";
+
+      const chipsHost = document.getElementById("detail-rating-chips");
+      chipsHost.innerHTML = "";
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 8.5, 9, 9.5, 10].forEach(val => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "rating-chip" + (Number(detailNotaInput.value) === val && detailNotaInput.value !== "" ? " active" : "");
+        chip.textContent = `⭐ ${val}`;
+        chip.addEventListener("click", () => {
+          detailNotaInput.value = val;
+          chipsHost.querySelectorAll(".rating-chip").forEach(c => c.classList.remove("active"));
+          chip.classList.add("active");
+        });
+        chipsHost.appendChild(chip);
+      });
+      const clearChip = document.createElement("button");
+      clearChip.type = "button";
+      clearChip.className = "rating-chip";
+      clearChip.textContent = "Limpar";
+      clearChip.addEventListener("click", () => {
+        detailNotaInput.value = "";
+        chipsHost.querySelectorAll(".rating-chip").forEach(c => c.classList.remove("active"));
+      });
+      chipsHost.appendChild(clearChip);
       document.getElementById("detail-fav-caps").value = obra.capitulosFavoritosTexto || (obra.capitulosFavoritos || []).join(", ");
       document.getElementById("detail-comments").value = obra.comentarios || "";
 
@@ -2439,6 +2540,7 @@
       if (!obra) return;
       obra.capituloLido = Math.max(0, Number(document.getElementById("detail-cap-lido").value) || 0);
       obra.totalCapitulos = Math.max(0, Number(document.getElementById("detail-cap-total").value) || 0);
+      obra.nota = parseNotaValue(document.getElementById("detail-nota").value);
       obra.capitulosFavoritosTexto = document.getElementById("detail-fav-caps").value.trim();
       obra.capitulosFavoritos = obra.capitulosFavoritosTexto
         ? obra.capitulosFavoritosTexto.split(",").map(s => s.trim()).filter(Boolean)
@@ -2602,6 +2704,7 @@
         capituloLido: Math.max(0, Number(raw.capituloLido) || 0),
         totalCapitulos: Math.max(0, Number(raw.totalCapitulos) || 0),
         favorita: Boolean(raw.favorita),
+        nota: parseNotaValue(raw.nota),
         categorias: Array.isArray(raw.categorias) ? [...new Set(raw.categorias.map(String))] : [],
         capitulosFavoritos: Array.isArray(raw.capitulosFavoritos) ? [...new Set(raw.capitulosFavoritos.map(String))] : [],
         capitulosFavoritosTexto: String(raw.capitulosFavoritosTexto || ""),
@@ -2625,6 +2728,7 @@
         capituloLido: Math.max(Number(curr.capituloLido) || 0, Number(inc.capituloLido) || 0),
         totalCapitulos: Math.max(Number(curr.totalCapitulos) || 0, Number(inc.totalCapitulos) || 0),
         favorita: Boolean(curr.favorita || inc.favorita),
+        nota: parseNotaValue(inc.nota) !== null ? parseNotaValue(inc.nota) : parseNotaValue(curr.nota),
         scans,
         scan: inc.scan || scans[0]?.scan || curr.scan || "",
         link: inc.link || scans[0]?.link || curr.link || "",
@@ -3032,6 +3136,64 @@
 
     let pendingReadUrl = "";
 
+    function isAndroidDevice() {
+      return /Android/i.test(navigator.userAgent || "");
+    }
+
+    function buildAndroidBrowserIntent(url, packageName = "") {
+      try {
+        const parsed = new URL(url);
+        const scheme = parsed.protocol.replace(":", "") || "https";
+        const withoutScheme = url.replace(/^https?:\/\//i, "");
+        const pkgPart = packageName ? `;package=${packageName}` : "";
+        return `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE${pkgPart};end`;
+      } catch (_) {
+        return url;
+      }
+    }
+
+    async function openUrlInPreferredBrowser(url, title = "Ler obra", browserPkg = "") {
+      if (!url) return;
+
+      // Se um pacote específico de navegador foi escolhido no Android (ex.: Firefox, Brave, Edge, Samsung, Opera, Chrome)
+      if (browserPkg && isAndroidDevice()) {
+        const intentUrl = buildAndroidBrowserIntent(url, browserPkg);
+        window.location.href = intentUrl;
+        return;
+      }
+
+      // No Capacitor nativo, usa @capacitor/share para abrir o seletor nativo do Android (onde aparecem navegadores e apps)
+      if (isCapacitorNative()) {
+        const { Share } = getCapacitorPlugins();
+        if (Share && typeof Share.share === "function") {
+          try {
+            await Share.share({
+              title,
+              text: title,
+              url,
+              dialogTitle: "Escolher navegador ou app para abrir"
+            });
+            return;
+          } catch (err) {
+            // Se o usuário cancelou o diálogo, não força abertura no Chrome
+            if (err && /cancel/i.test(String(err.message || err))) return;
+          }
+        }
+      }
+
+      // Na web mobile / navegador comum, tenta navigator.share antes do fallback
+      if (navigator.share) {
+        try {
+          await navigator.share({ title, url });
+          return;
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+        }
+      }
+
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+
     function openReadChooser(obra) {
       const scans = (Array.isArray(obra.scans) && obra.scans.length)
         ? obra.scans.filter(s => s && s.link)
@@ -3046,6 +3208,7 @@
       }
 
       if ((prefs.readActionMode || "ask") === "direct" && scans.length === 1) {
+        markLastOpened(obra.id);
         window.open(scans[0].link, "_blank", "noopener,noreferrer");
         return;
       }
@@ -3053,37 +3216,84 @@
       pendingReadUrl = scans[0].link;
       document.getElementById("read-choice-title").textContent = `Ler "${obra.nome}"`;
       document.getElementById("read-choice-subtitle").textContent =
-        "Escolha qual scan abrir ou copie/abra o link para usar o navegador de sua preferência (Chrome, Brave, Firefox, Safari, etc.):";
+        "1) Selecione a scan desejada e 2) escolha em qual navegador deseja abrir:";
 
       const scanOpts = document.getElementById("read-scan-options");
-      scanOpts.innerHTML = "";
-      scans.forEach((s, idx) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "browser-choice-btn";
-        btn.innerHTML = `
-          <span>🌐 ${s.scan || `Opção ${idx + 1}`}</span>
-          <span class="browser-choice-sub">${s.link}</span>
-        `;
-        btn.addEventListener("click", () => {
-          pendingReadUrl = s.link;
-          document.getElementById("modal-read-choice").classList.remove("open");
-          window.open(s.link, "_blank", "noopener,noreferrer");
+      const renderScanButtons = () => {
+        scanOpts.innerHTML = "";
+        scans.forEach((s, idx) => {
+          const isSelectedScan = s.link === pendingReadUrl;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "browser-choice-btn";
+          if (isSelectedScan) {
+            btn.style.borderColor = "var(--purple)";
+            btn.style.background = "var(--bg-card-hover)";
+          }
+          btn.innerHTML = `
+            <span>${isSelectedScan ? "✅" : "🌐"} ${s.scan || `Opção ${idx + 1}`}</span>
+            <span class="browser-choice-sub">${s.link}</span>
+          `;
+          btn.addEventListener("click", () => {
+            pendingReadUrl = s.link;
+            renderScanButtons();
+            showToast(`Scan selecionada: ${s.scan || `Opção ${idx + 1}`}`);
+          });
+          scanOpts.appendChild(btn);
         });
-        scanOpts.appendChild(btn);
-      });
+      };
+      renderScanButtons();
 
       const helpers = document.getElementById("read-browser-helpers");
+      const androidBrowsers = [
+        { label: "🦊 Abrir no Firefox", sub: "org.mozilla.firefox", pkg: "org.mozilla.firefox" },
+        { label: "🦁 Abrir no Brave", sub: "com.brave.browser", pkg: "com.brave.browser" },
+        { label: "🌐 Abrir no Google Chrome", sub: "com.android.chrome", pkg: "com.android.chrome" },
+        { label: "🌀 Abrir no Edge", sub: "com.microsoft.emmx", pkg: "com.microsoft.emmx" },
+        { label: "🔴 Abrir no Opera", sub: "com.opera.browser", pkg: "com.opera.browser" },
+        { label: "🌌 Abrir no Samsung Internet", sub: "com.sec.android.app.sbrowser", pkg: "com.sec.android.app.sbrowser" }
+      ];
+
       helpers.innerHTML = `
-        <button type="button" class="browser-choice-btn" id="btn-copy-read-link">
-          <span>📋 Copiar link para colar em outro navegador</span>
-          <span class="browser-choice-sub">Chrome / Brave / Edge / etc.</span>
+        <button type="button" class="browser-choice-btn" id="btn-system-chooser-link">
+          <span>📲 Seletor do sistema / Compartilhar</span>
+          <span class="browser-choice-sub">Escolher app instalado</span>
         </button>
-        <button type="button" class="browser-choice-btn" id="btn-share-read-link">
-          <span>↗️ Compartilhar link (escolher app/navegador)</span>
-          <span class="browser-choice-sub">Menu do sistema</span>
+        ${isAndroidDevice() ? androidBrowsers.map(b => `
+          <button type="button" class="browser-choice-btn btn-specific-browser" data-pkg="${b.pkg}">
+            <span>${b.label}</span>
+            <span class="browser-choice-sub">Abrir direto</span>
+          </button>
+        `).join("") : ""}
+        <button type="button" class="browser-choice-btn" id="btn-open-default-tab">
+          <span>🔗 Abrir na aba padrão do navegador</span>
+          <span class="browser-choice-sub">Nova aba</span>
+        </button>
+        <button type="button" class="browser-choice-btn" id="btn-copy-read-link">
+          <span>📋 Copiar link para colar manualmente</span>
+          <span class="browser-choice-sub">Área de transferência</span>
         </button>
       `;
+
+      helpers.querySelector("#btn-system-chooser-link").addEventListener("click", async () => {
+        markLastOpened(obra.id);
+        document.getElementById("modal-read-choice").classList.remove("open");
+        await openUrlInPreferredBrowser(pendingReadUrl, obra.nome, "");
+      });
+
+      helpers.querySelectorAll(".btn-specific-browser").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          markLastOpened(obra.id);
+          document.getElementById("modal-read-choice").classList.remove("open");
+          await openUrlInPreferredBrowser(pendingReadUrl, obra.nome, btn.dataset.pkg);
+        });
+      });
+
+      helpers.querySelector("#btn-open-default-tab").addEventListener("click", () => {
+        markLastOpened(obra.id);
+        document.getElementById("modal-read-choice").classList.remove("open");
+        window.open(pendingReadUrl, "_blank", "noopener,noreferrer");
+      });
 
       helpers.querySelector("#btn-copy-read-link").addEventListener("click", async () => {
         try {
@@ -3091,16 +3301,6 @@
           showToast("Link copiado! Cole no navegador desejado.");
         } catch (_) {
           prompt("Copie o link abaixo para abrir em outro navegador:", pendingReadUrl);
-        }
-      });
-
-      helpers.querySelector("#btn-share-read-link").addEventListener("click", async () => {
-        if (navigator.share) {
-          try {
-            await navigator.share({ title: obra.nome, url: pendingReadUrl });
-          } catch (_) {}
-        } else {
-          window.open(pendingReadUrl, "_blank", "noopener,noreferrer");
         }
       });
 
