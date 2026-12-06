@@ -2870,28 +2870,6 @@
       });
     }
 
-
-    function showStreamingBackupDiagnostic() {
-      try {
-        const raw = localStorage.getItem("laryvas_stream_diag_v1");
-        if (!raw) return;
-        const d = JSON.parse(raw);
-        if (!d || !d.stage || d.stage === "backup-salvo") return;
-        setTimeout(() => {
-          alert(
-            "DIAGNÓSTICO DO BACKUP\\n\\n" +
-            "Última etapa: " + d.stage + "\\n" +
-            "Obras enviadas: " + (d.enviadas ?? d.obras ?? "não informado") +
-            (d.total ? " de " + d.total : "") + "\\n" +
-            "Última obra: " + (d.ultimaObra || "não informada") + "\\n" +
-            "Erro: " + (d.erro || "nenhum erro registrado") + "\\n" +
-            "Horário: " + (d.at || "não informado")
-          );
-        }, 1400);
-      } catch (_) {}
-    }
-    window.addEventListener("load", showStreamingBackupDiagnostic);
-
     async function exportSingleZipBackup({ listaObras, prefixoArquivo, filtro = null, updateLastBackup = false }) {
       const timestamp = new Date().toISOString();
       const dataIso = timestamp.slice(0, 10);
@@ -2920,63 +2898,41 @@
           typeof window.Android.beginStreamingZip === "function" &&
           typeof window.Android.appendStreamingJson === "function" &&
           typeof window.Android.finishStreamingZip === "function") {
-        try {
-          localStorage.setItem("laryvas_stream_diag_v1", JSON.stringify({
-            stage: "streaming-inicio",
-            obras: obrasOrigem.length,
-            at: new Date().toISOString()
-          }));
-        } catch (_) {}
         await new Promise((resolve, reject) => {
           let settled = false;
           window.__onNativeBackupSaved = (res) => {
             if (settled) return;
             settled = true;
             window.__onNativeBackupSaved = null;
-            if (res && res.ok) {
-              try { localStorage.setItem("laryvas_stream_diag_v1", JSON.stringify({
-                stage: "backup-salvo", bytes: res.bytes || 0, at: new Date().toISOString()
-              })); } catch (_) {}
-              resolve(res);
-            } else {
-              try { localStorage.setItem("laryvas_stream_diag_v1", JSON.stringify({
-                stage: "erro-android", erro: (res && res.error) || "Falha ao salvar ZIP", at: new Date().toISOString()
-              })); } catch (_) {}
-              reject(new Error((res && res.error) || "Falha ao salvar ZIP no Android."));
-            }
+            if (res && res.ok) resolve(res);
+            else reject(new Error((res && res.error) || "Falha ao salvar ZIP no Android."));
           };
           try {
             window.Android.beginStreamingZip(zipFileName);
-            try { localStorage.setItem("laryvas_stream_diag_v1", JSON.stringify({
-              stage: "zip-nativo-iniciado", obras: obrasOrigem.length, at: new Date().toISOString()
-            })); } catch (_) {}
             const header = JSON.stringify(manifestHeader);
             window.Android.appendStreamingJson(header.slice(0, -1) + ',"obras":[');
-            try { localStorage.setItem("laryvas_stream_diag_v1", JSON.stringify({
-              stage: "cabecalho-enviado", obras: obrasOrigem.length, at: new Date().toISOString()
-            })); } catch (_) {}
             (async () => {
               try {
                 for (let i = 0; i < obrasOrigem.length; i++) {
-                  const obraJson = JSON.stringify(obrasOrigem[i]);
-                  window.Android.appendStreamingJson((i ? "," : "") + obraJson);
-                  if (i % 10 === 9 || i === obrasOrigem.length - 1) {
-                    try { localStorage.setItem("laryvas_stream_diag_v1", JSON.stringify({
-                      stage: "obras-enviadas", enviadas: i + 1, total: obrasOrigem.length,
-                      ultimaObra: (obrasOrigem[i] && (obrasOrigem[i].id || obrasOrigem[i].titulo || obrasOrigem[i].nome)) || "sem-identificador",
-                      at: new Date().toISOString()
-                    })); } catch (_) {}
+                  const obraJson = (i ? "," : "") + JSON.stringify(obrasOrigem[i]);
+                  // Limita cada chamada pela ponte Android a aproximadamente 64 KB.
+                  // Evita cortar pares substitutos UTF-16 no meio de um caractere.
+                  const chunkChars = 64 * 1024;
+                  for (let offset = 0; offset < obraJson.length; ) {
+                    let end = Math.min(offset + chunkChars, obraJson.length);
+                    if (end < obraJson.length) {
+                      const last = obraJson.charCodeAt(end - 1);
+                      const next = obraJson.charCodeAt(end);
+                      if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end--;
+                    }
+                    window.Android.appendStreamingJson(obraJson.slice(offset, end));
+                    offset = end;
                     await new Promise(r => setTimeout(r, 0));
                   }
+                  if (i % 10 === 9) await new Promise(r => setTimeout(r, 0));
                 }
                 window.Android.appendStreamingJson("]}");
-                try { localStorage.setItem("laryvas_stream_diag_v1", JSON.stringify({
-                  stage: "json-finalizado", obras: obrasOrigem.length, at: new Date().toISOString()
-                })); } catch (_) {}
                 window.Android.finishStreamingZip();
-                try { localStorage.setItem("laryvas_stream_diag_v1", JSON.stringify({
-                  stage: "finalizacao-android-solicitada", obras: obrasOrigem.length, at: new Date().toISOString()
-                })); } catch (_) {}
               } catch (err) {
                 window.__onNativeBackupSaved = null;
                 settled = true;
