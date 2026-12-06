@@ -2829,16 +2829,35 @@
       return Boolean(window.Android && typeof window.Android.saveBackupFile === "function");
     }
 
+    function hasAndroidBridgeChunkedSave() {
+      return Boolean(
+        window.Android &&
+        typeof window.Android.beginBackupFile === "function" &&
+        typeof window.Android.appendBackupChunk === "function" &&
+        typeof window.Android.finishBackupFile === "function"
+      );
+    }
+
     function saveZipViaAndroidBridge(fileName, zipBytes) {
       return new Promise((resolve, reject) => {
-        const b64 = uint8ToBase64(zipBytes);
         window.__onNativeBackupSaved = (res) => {
           window.__onNativeBackupSaved = null;
           if (res && res.ok) resolve(res);
           else reject(new Error((res && res.error) || "Falha ao salvar ZIP no Android."));
         };
         try {
-          window.Android.saveBackupFile(fileName, "application/zip", b64);
+          if (hasAndroidBridgeChunkedSave()) {
+            window.Android.beginBackupFile(fileName, "application/zip");
+            const byteStep = 196608; // 192 KB de bytes -> ~256 KB em Base64 por chamada
+            for (let i = 0; i < zipBytes.length; i += byteStep) {
+              const slice = zipBytes.subarray(i, Math.min(i + byteStep, zipBytes.length));
+              window.Android.appendBackupChunk(uint8ToBase64(slice));
+            }
+            window.Android.finishBackupFile();
+          } else {
+            const b64 = uint8ToBase64(zipBytes);
+            window.Android.saveBackupFile(fileName, "application/zip", b64);
+          }
         } catch (err) {
           window.__onNativeBackupSaved = null;
           reject(err);
