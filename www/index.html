@@ -2639,9 +2639,181 @@
       };
     }
 
-    async function downloadJson(payload, filename) {
-      const jsonText = JSON.stringify(payload, null, 2);
+    // Limite alvo por parte (~2,5 MB em bytes UTF-8), ajustável após testes
+    const BACKUP_MAX_BYTES = Math.floor(2.5 * 1024 * 1024);
+    const RESTORE_BATCH_SIZE = 15;
 
+    function estimateUtf8Bytes(str) {
+      if (!str) return 0;
+      if (typeof TextEncoder !== "undefined") {
+        return new TextEncoder().encode(str).length;
+      }
+      return str.length * 2;
+    }
+
+    function generateBackupId() {
+      return `bkp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    function buildSafePrefsSnapshot() {
+      return {
+        theme: prefs.theme || "dark",
+        accent: prefs.accent || "roxo",
+        columns: Number(prefs.columns) || 3,
+        reminderDays: Number(prefs.reminderDays) || 7,
+        readActionMode: prefs.readActionMode || "ask",
+        lastOpenedId: prefs.lastOpenedId || null
+      };
+    }
+
+    function buildChunkPayload({
+      backupId,
+      parte,
+      totalPartes = null,
+      obrasFatia,
+      isFirstPart,
+      dataIso,
+      timestamp,
+      filtro = null
+    }) {
+      const payload = {
+        formato: filtro ? "LARYVAS_PARCIAL_CHUNKS" : "LARYVAS_BACKUP_CHUNKS",
+        versao: 6,
+        backupId,
+        parte,
+        ...(totalPartes !== null ? { totalPartes } : {}),
+        isPrimeiraParte: Boolean(isFirstPart),
+        data: dataIso,
+        criadoEm: timestamp,
+        ...(filtro ? { filtro } : {}),
+        ...(isFirstPart ? {
+          categoriasCustom: Array.isArray(categoriasCustom) ? categoriasCustom : [],
+          prefs: buildSafePrefsSnapshot(),
+          lixeira: Array.isArray(lixeira) ? lixeira : []
+        } : {}),
+        obras: obrasFatia
+      };
+      return JSON.stringify(payload);
+    }
+
+    /**
+     * Calcula previamente as faixas (índices início/fim) sem armazenar
+     * strings JSON gigantes, para saber o `totalPartes` antes de gerar cada arquivo.
+     * Garante que mesmo uma única obra muito pesada (> 2,5 MB) sempre avança `end` e `cursor`
+     * sem nunca entrar em loop infinito.
+     */
+    async function exportObrasInSizeChunks({ listaObras, prefixoArquivo, filtro = null, updateLastBackup = false }) {
+      const timestamp = new Date().toISOString();
+      const dataIso = timestamp.slice(0, 10);
+      const backupId = generateBackupId();
+      const obrasOrigem = Array.isArray(listaObras) ? listaObras : [];
+
+      const ranges = [];
+      let cursor = 0;
+
+      if (obrasOrigem.length === 0) {
+        ranges.push({ start: 0, end: 0 });
+      } else {
+        while (cursor < obrasOrigem.length) {
+          const partNum = ranges.length + 1;
+          const isFirstPart = partNum === 1;
+          const start = cursor;
+          let end = cursor;
+
+          while (end < obrasOrigem.length) {
+            const candidateEnd = end + 1;
+            const testeFatia = obrasOrigem.slice(start, candidateEnd);
+            // Usa totalPartes placeholder (999) para estimativa segura de tamanho
+            const jsonTeste = buildChunkPayload({
+              backupId,
+              parte: partNum,
+              totalPartes: 999,
+              obrasFatia: testeFatia,
+              isFirstPart,
+              dataIso,
+              timestamp,
+              filtro
+            });
+            const bytesTeste = estimateUtf8Bytes(jsonTeste);
+
+            if (candidateEnd - start > 1 && bytesTeste > BACKUP_MAX_BYTES) {
+              break;
+            }
+
+            end = candidateEnd;
+
+            // Se apenas 1 obra já ultrapassa o limite, isola essa obra na parte atual e avança
+            if (end - start === 1 && bytesTeste > BACKUP_MAX_BYTES) {
+              break;
+            }
+          }
+
+          if (end <= start) {
+            end = Math.min(obrasOrigem.length, start + 1);
+          }
+
+          ranges.push({ start, end });
+          cursor = end;
+        }
+      }
+
+      const totalPartes = ranges.length;
+      let deliveryMode = "browser";
+      const oversizedParts = [];
+
+      for (let idx = 0; idx < totalPartes; idx++) {
+        const partNum = idx + 1;
+        const isFirstPart = partNum === 1;
+        const { start, end } = ranges[idx];
+        let fatia = obrasOrigem.slice(start, end);
+
+        let jsonCompacto = buildChunkPayload({
+          backupId,
+          parte: partNum,
+          totalPartes,
+          obrasFatia: fatia,
+          isFirstPart,
+          dataIso,
+          timestamp,
+          filtro
+        });
+
+        const filename = totalPartes === 1
+          ? `${prefixoArquivo}-${dataIso}.json`
+          : `${prefixoArquivo}-${dataIso}-parte-${partNum}-de-${totalPartes}.json`;
+
+        const partBytes = estimateUtf8Bytes(jsonCompacto);
+        if (partBytes > BACKUP_MAX_BYTES) {
+          oversizedParts.push({ filename, bytes: partBytes });
+        }
+
+        deliveryMode = await downloadJsonString(jsonCompacto, filename);
+
+        // Libera referências antes de gerar a próxima parte
+        jsonCompacto = null;
+        fatia = null;
+
+        if (idx < totalPartes - 1) {
+          await new Promise((r) => setTimeout(r, 450));
+        }
+      }
+
+      if (updateLastBackup) {
+        prefs.lastBackupAt = timestamp;
+        await persistAll();
+        renderBackupBanner();
+      }
+
+      return { totalPartes, deliveryMode, oversizedParts };
+    }
+
+    function describeOversizedParts(oversizedParts = []) {
+      if (!oversizedParts.length) return "";
+      const names = oversizedParts.map((part) => part.filename).join(", ");
+      return ` Atenção: ${oversizedParts.length} parte(s) ultrapassaram 2,5 MB porque contêm obra(s) individual(is) muito grande(s): ${names}.`;
+    }
+
+    async function downloadJsonString(jsonText, filename) {
       if (isCapacitorNative()) {
         const { Filesystem, Share } = getCapacitorPlugins();
         if (!Filesystem) {
@@ -2684,7 +2856,7 @@
       return "browser";
     }
 
-    function normalizeImportedObra(raw, index) {
+    function normalizeImportedObra(raw, index, options = {}) {
       if (!raw || typeof raw !== "object" || !String(raw.nome || "").trim()) {
         throw new Error(`Item ${index + 1} do backup não possui nome válido.`);
       }
@@ -2693,7 +2865,7 @@
         fontes.push({ scan: String(raw.scan || ""), link: String(raw.link || "") });
       }
       const statusValid = ["Quero ler", "Lendo", "Concluída", "Em espera", "Dropada"];
-      return {
+      const normalized = {
         id: raw.id ?? `imp-${Date.now()}-${index}`,
         nome: String(raw.nome).trim(),
         scan: String(raw.scan || fontes[0]?.scan || "").trim(),
@@ -2711,6 +2883,13 @@
         comentarios: String(raw.comentarios || ""),
         atualizadoEm: raw.atualizadoEm || new Date().toISOString()
       };
+      if (options.preserveTrashDate || raw.excluidaEm) {
+        const parsedMs = Date.parse(raw.excluidaEm || "");
+        normalized.excluidaEm = Number.isFinite(parsedMs)
+          ? new Date(parsedMs).toISOString()
+          : (options.preserveTrashDate ? new Date().toISOString() : undefined);
+      }
+      return normalized;
     }
 
     function mergeObra(curr, inc) {
@@ -2739,52 +2918,422 @@
       };
     }
 
-    document.getElementById("hidden-json-input").addEventListener("change", async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
-      try {
-        const parsed = JSON.parse(await file.text());
-        const rawList = Array.isArray(parsed) ? parsed : (parsed.obras || parsed.works);
-        if (!Array.isArray(rawList)) throw new Error("Formato de backup JSON inválido.");
+    async function parseAndValidateBackupFile(file) {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object") {
+        throw new Error(`O ficheiro "${file.name}" não contém um objeto JSON válido.`);
+      }
 
-        const imported = rawList.map((item, idx) => normalizeImportedObra(item, idx));
-        const importedTrash = Array.isArray(parsed.lixeira)
-          ? parsed.lixeira.map((item, idx) => normalizeImportedObra(item, idx))
-          : [];
+      const rawObras = Array.isArray(parsed)
+        ? parsed
+        : (Array.isArray(parsed.obras) ? parsed.obras : (Array.isArray(parsed.works) ? parsed.works : null));
 
-        if (jsonImportMode === "replace") {
-          if (!confirm(`Substituir biblioteca atual por ${imported.length} obra(s) do backup?`)) return;
-          obras = imported;
-          lixeira = importedTrash;
-          showToast(`Backup restaurado: ${obras.length} obra(s)!`);
-        } else if (jsonImportMode === "merge") {
-          let updated = 0, added = 0;
-          const byId = new Map(obras.map((o, i) => [String(o.id), i]));
-          const byName = new Map(obras.map((o, i) => [normalizeKey(o.nome), i]));
+      if (!Array.isArray(rawObras)) {
+        throw new Error(`O ficheiro "${file.name}" não possui lista de obras válida.`);
+      }
 
-          imported.forEach(item => {
-            const idx = byId.has(String(item.id)) ? byId.get(String(item.id)) : byName.get(normalizeKey(item.nome));
-            if (idx !== undefined) {
-              obras[idx] = mergeObra(obras[idx], item);
-              updated++;
-            } else {
-              obras.push(item);
-              added++;
-            }
-          });
-          showToast(`Mesclado: ${updated} atualizada(s), ${added} nova(s).`);
-        } else if (jsonImportMode === "new") {
-          const existingNames = new Set([...obras, ...lixeira].map(o => normalizeKey(o.nome)));
-          const onlyNew = imported.filter(item => !existingNames.has(normalizeKey(item.nome)));
-          obras.push(...onlyNew);
-          showToast(`${onlyNew.length} obra(s) nova(s) adicionada(s).`);
+      const obrasNormalizadas = rawObras.map((item, idx) => normalizeImportedObra(item, idx));
+      const lixeiraNormalizada = Array.isArray(parsed.lixeira)
+        ? parsed.lixeira.map((item, idx) => normalizeImportedObra(item, idx, { preserveTrashDate: true }))
+        : [];
+      const hasCategoriasField = Array.isArray(parsed.categoriasCustom);
+      const categoriasImportadas = hasCategoriasField
+        ? [...new Set(parsed.categoriasCustom.map((c) => String(c || "").trim()).filter(Boolean))]
+        : [];
+      const prefsImportadas = (parsed.prefs && typeof parsed.prefs === "object")
+        ? parsed.prefs
+        : null;
+
+      const hasTotalPartesField = parsed.totalPartes !== undefined && parsed.totalPartes !== null && parsed.totalPartes !== "";
+      const rawTotalPartes = hasTotalPartesField ? Number(parsed.totalPartes) : null;
+      const validTotalPartes = (hasTotalPartesField && Number.isInteger(rawTotalPartes) && Number.isFinite(rawTotalPartes) && rawTotalPartes > 0)
+        ? rawTotalPartes
+        : null;
+
+      const rawParte = (parsed.parte !== undefined && parsed.parte !== null && parsed.parte !== "")
+        ? Number(parsed.parte)
+        : 1;
+      const validParte = (Number.isInteger(rawParte) && Number.isFinite(rawParte) && rawParte >= 1)
+        ? rawParte
+        : NaN;
+
+      return {
+        fileName: file.name,
+        backupId: parsed.backupId ? String(parsed.backupId) : null,
+        parte: validParte,
+        hasInvalidParteField: parsed.parte !== undefined && parsed.parte !== null && parsed.parte !== "" && !Number.isInteger(rawParte),
+        totalPartes: validTotalPartes,
+        hasInvalidTotalPartesField: hasTotalPartesField && validTotalPartes === null,
+        isPrimeiraParte: Boolean(parsed.isPrimeiraParte) || validParte === 1,
+        isChunkedFormat: Boolean(
+          parsed.backupId ||
+          hasTotalPartesField ||
+          parsed.parte !== undefined ||
+          String(parsed.formato || "").includes("CHUNKS")
+        ),
+        obras: obrasNormalizadas,
+        lixeira: lixeiraNormalizada,
+        hasCategoriasField,
+        categoriasCustom: categoriasImportadas,
+        prefs: prefsImportadas
+      };
+    }
+
+    function validateChunkSequence(parsedParts, mode) {
+      if (!parsedParts.length) {
+        throw new Error("Nenhum ficheiro selecionado.");
+      }
+
+      const chunkedParts = parsedParts.filter((p) => p.isChunkedFormat);
+      const legacyParts = parsedParts.filter((p) => !p.isChunkedFormat);
+
+      // Bloqueia mistura de arquivos de backup dividido com arquivos JSON legados
+      if (chunkedParts.length > 0 && legacyParts.length > 0) {
+        throw new Error(
+          `Não é permitido misturar arquivos de backup dividido (${chunkedParts.map((p) => p.fileName).join(", ")}) com arquivo JSON legado (${legacyParts.map((p) => p.fileName).join(", ")}). Selecione apenas arquivos do mesmo backup.`
+        );
+      }
+
+      if (!chunkedParts.length) {
+        // Backup legado de ficheiro único
+        return;
+      }
+
+      // Garante que todas as partes divididas possuam backupId e pertençam ao mesmo backup
+      const missingIdParts = chunkedParts.filter((p) => !p.backupId);
+      if (missingIdParts.length > 0) {
+        throw new Error(
+          `O(s) arquivo(s) ${missingIdParts.map((p) => p.fileName).join(", ")} não possui(em) identificação de backup (backupId) válida.`
+        );
+      }
+
+      const invalidTotalParts = chunkedParts.filter((p) => p.hasInvalidTotalPartesField);
+      if (invalidTotalParts.length > 0) {
+        throw new Error(
+          `O(s) arquivo(s) ${invalidTotalParts.map((p) => p.fileName).join(", ")} possui(em) um valor inválido para totalPartes. Exige-se um número inteiro positivo e finito.`
+        );
+      }
+
+      const invalidParteFiles = chunkedParts.filter((p) => p.hasInvalidParteField || !Number.isInteger(p.parte) || !Number.isFinite(p.parte) || p.parte < 1);
+      if (invalidParteFiles.length > 0) {
+        throw new Error(
+          `O(s) arquivo(s) ${invalidParteFiles.map((p) => p.fileName).join(", ")} possui(em) número de parte inválido.`
+        );
+      }
+
+      const backupIds = new Set(chunkedParts.map((p) => p.backupId));
+      if (backupIds.size > 1) {
+        throw new Error("Os ficheiros selecionados pertencem a backups diferentes. Selecione apenas as partes do mesmo backup.");
+      }
+
+      // Garante que todas as partes informem o mesmo totalPartes esperado (quando presente)
+      const declaredTotals = [...new Set(
+        chunkedParts
+          .map((p) => p.totalPartes)
+          .filter((t) => t !== null && t !== undefined)
+      )];
+
+      if (declaredTotals.length > 1) {
+        throw new Error(
+          `As partes selecionadas informam totais de partes divergentes (${declaredTotals.join(" e ")}). Verifique os arquivos escolhidos.`
+        );
+      }
+
+      const expectedTotal = declaredTotals.length === 1 ? declaredTotals[0] : null;
+      const seenPartNumbers = new Set();
+
+      for (const p of chunkedParts) {
+        if (expectedTotal !== null && p.parte > expectedTotal) {
+          throw new Error(
+            `O arquivo "${p.fileName}" informa parte ${p.parte}, que excede o total esperado de ${expectedTotal} parte(s).`
+          );
+        }
+        if (seenPartNumbers.has(p.parte)) {
+          throw new Error(`A parte ${p.parte} foi selecionada mais de uma vez (${p.fileName}).`);
+        }
+        seenPartNumbers.add(p.parte);
+      }
+
+      // No modo "replace", exige total declarado e sequência completa para evitar
+      // substituir a biblioteca com um backup dividido incompleto.
+      if (mode === "replace") {
+        if (expectedTotal === null) {
+          throw new Error(
+            "Este backup dividido não informa totalPartes. Por segurança, não é possível substituir a biblioteca. Gere novamente o backup na versão atual do LARYVAS e selecione todas as partes."
+          );
         }
 
-        await persistAll();
+        if (!seenPartNumbers.has(1)) {
+          throw new Error(
+            "A restauração por substituição exige a parte 1 do backup (contendo metadados iniciais, categorias e configurações)."
+          );
+        }
+
+        if (expectedTotal !== null) {
+          if (chunkedParts.length !== expectedTotal) {
+            const faltantes = [];
+            for (let n = 1; n <= expectedTotal; n++) {
+              if (!seenPartNumbers.has(n)) faltantes.push(n);
+            }
+            throw new Error(
+              `Backup incompleto: este backup possui ${expectedTotal} parte(s), mas falta(m) a(s) parte(s): ${faltantes.join(", ")}. Selecione todas as partes antes de substituir.`
+            );
+          }
+        }
+      }
+    }
+
+    /**
+     * Grava todas as chaves da store `dados` em uma única transação atômica do IndexedDB:
+     * ou todas as alterações são confirmadas juntas, ou nada é alterado em caso de falha.
+     */
+    function writeAllAtomicTransaction(entriesMap) {
+      return new Promise((resolve, reject) => {
+        if (!db) return reject(new Error("Banco IndexedDB não está aberto."));
+        const tx = db.transaction("dados", "readwrite");
+        const store = tx.objectStore("dados");
+        const nowIso = new Date().toISOString();
+
+        for (const [key, value] of Object.entries(entriesMap)) {
+          store.put({ id: key, value, updatedAt: nowIso });
+        }
+
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("Falha na transação atômica do IndexedDB."));
+        tx.onabort = () => reject(tx.error || new Error("Transação do IndexedDB foi abortada."));
+      });
+    }
+
+    async function applyRestoredChunksSafely(parsedParts, mode) {
+      validateChunkSequence(parsedParts, mode);
+
+      const orderedParts = [...parsedParts].sort((a, b) => a.parte - b.parte);
+
+      const todasObrasImportadas = [];
+      const todasLixeiraImportadas = [];
+      const todasCategoriasImportadas = new Set();
+      let anyPartHadCategoriasField = false;
+      let prefsMescladas = null;
+
+      for (const part of orderedParts) {
+        todasObrasImportadas.push(...part.obras);
+        todasLixeiraImportadas.push(...part.lixeira);
+        if (part.hasCategoriasField) {
+          anyPartHadCategoriasField = true;
+          part.categoriasCustom.forEach((c) => todasCategoriasImportadas.add(c));
+        }
+        if (part.prefs) {
+          prefsMescladas = { ...(prefsMescladas || {}), ...part.prefs };
+        }
+      }
+
+      if (mode === "replace") {
+        // Prepara em lotes pequenos para não travar a UI antes da transação única
+        const proximasObras = [];
+        const seenReplaceKeys = new Set();
+        for (let i = 0; i < todasObrasImportadas.length; i += RESTORE_BATCH_SIZE) {
+          const lote = todasObrasImportadas.slice(i, i + RESTORE_BATCH_SIZE);
+          for (const item of lote) {
+            const k = `${String(item.id)}|${normalizeKey(item.nome)}`;
+            if (!seenReplaceKeys.has(k)) {
+              proximasObras.push(item);
+              seenReplaceKeys.add(k);
+            }
+          }
+          if (i + RESTORE_BATCH_SIZE < todasObrasImportadas.length) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+        }
+
+        // Em substituição completa:
+        // - Se o backup possui categoriasCustom (mesmo vazio), substitui exatamente por elas;
+        // - Se for um backup legado sem campo categoriasCustom, deriva apenas das categorias presentes nas obras importadas.
+        const proximasCategorias = anyPartHadCategoriasField
+          ? Array.from(todasCategoriasImportadas)
+          : [...new Set(proximasObras.flatMap((o) => o.categorias || []))];
+
+        const proximasPrefs = prefsMescladas
+          ? {
+              ...prefs,
+              ...buildSafePrefsSnapshot(),
+              ...prefsMescladas,
+              lastBackupAt: prefs.lastBackupAt
+            }
+          : prefs;
+
+        // Grava todas as 4 chaves na mesma transação atômica do IndexedDB
+        await writeAllAtomicTransaction({
+          biblioteca_v1: proximasObras,
+          lixeira_v1: todasLixeiraImportadas,
+          categorias_v1: proximasCategorias,
+          prefs_v1: proximasPrefs
+        });
+
+        // Só atualiza o estado em memória após o commit da transação
+        obras = proximasObras;
+        lixeira = todasLixeiraImportadas;
+        categoriasCustom = proximasCategorias;
+        prefs = proximasPrefs;
+
+        return {
+          mode: "replace",
+          totalImported: obras.length,
+          updatedCount: 0,
+          addedCount: obras.length
+        };
+      }
+
+      if (mode === "merge") {
+        let updatedCount = 0;
+        let addedCount = 0;
+        const proximasObras = [...obras];
+        const byId = new Map(proximasObras.map((o, i) => [String(o.id), i]));
+        const byName = new Map(proximasObras.map((o, i) => [normalizeKey(o.nome), i]));
+
+        for (let i = 0; i < todasObrasImportadas.length; i += RESTORE_BATCH_SIZE) {
+          const lote = todasObrasImportadas.slice(i, i + RESTORE_BATCH_SIZE);
+          for (const item of lote) {
+            const idx = byId.has(String(item.id))
+              ? byId.get(String(item.id))
+              : byName.get(normalizeKey(item.nome));
+            if (idx !== undefined) {
+              proximasObras[idx] = mergeObra(proximasObras[idx], item);
+              updatedCount++;
+            } else {
+              const novoIdx = proximasObras.length;
+              proximasObras.push(item);
+              byId.set(String(item.id), novoIdx);
+              byName.set(normalizeKey(item.nome), novoIdx);
+              addedCount++;
+            }
+          }
+          if (i + RESTORE_BATCH_SIZE < todasObrasImportadas.length) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+        }
+
+        const proximaLixeira = [...lixeira];
+        const trashKeys = new Set(proximaLixeira.map((t) => `${String(t.id)}|${normalizeKey(t.nome)}`));
+        for (const tItem of todasLixeiraImportadas) {
+          const tKey = `${String(tItem.id)}|${normalizeKey(tItem.nome)}`;
+          if (!trashKeys.has(tKey)) {
+            proximaLixeira.push(tItem);
+            trashKeys.add(tKey);
+          }
+        }
+
+        const proximasCategorias = [...new Set([...categoriasCustom, ...todasCategoriasImportadas])];
+
+        await writeAllAtomicTransaction({
+          biblioteca_v1: proximasObras,
+          lixeira_v1: proximaLixeira,
+          categorias_v1: proximasCategorias,
+          prefs_v1: prefs
+        });
+
+        obras = proximasObras;
+        lixeira = proximaLixeira;
+        categoriasCustom = proximasCategorias;
+
+        return {
+          mode: "merge",
+          totalImported: todasObrasImportadas.length,
+          updatedCount,
+          addedCount
+        };
+      }
+
+      // Modo "new": adiciona somente obras novas sem duplicar existentes ou itens na lixeira
+      const existingKeys = new Set(
+        [...obras, ...lixeira].map((o) => `${String(o.id)}|${normalizeKey(o.nome)}`)
+      );
+      const existingNames = new Set(
+        [...obras, ...lixeira].map((o) => normalizeKey(o.nome))
+      );
+
+      const onlyNew = [];
+      for (let i = 0; i < todasObrasImportadas.length; i += RESTORE_BATCH_SIZE) {
+        const lote = todasObrasImportadas.slice(i, i + RESTORE_BATCH_SIZE);
+        for (const item of lote) {
+          const kIdName = `${String(item.id)}|${normalizeKey(item.nome)}`;
+          const kName = normalizeKey(item.nome);
+          if (!existingKeys.has(kIdName) && !existingNames.has(kName)) {
+            onlyNew.push(item);
+            existingKeys.add(kIdName);
+            existingNames.add(kName);
+          }
+        }
+        if (i + RESTORE_BATCH_SIZE < todasObrasImportadas.length) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      }
+
+      const proximasObras = [...obras, ...onlyNew];
+      const proximasCategorias = [...new Set([...categoriasCustom, ...todasCategoriasImportadas])];
+
+      await writeAllAtomicTransaction({
+        biblioteca_v1: proximasObras,
+        lixeira_v1: lixeira,
+        categorias_v1: proximasCategorias,
+        prefs_v1: prefs
+      });
+
+      obras = proximasObras;
+      categoriasCustom = proximasCategorias;
+
+      return {
+        mode: "new",
+        totalImported: todasObrasImportadas.length,
+        updatedCount: 0,
+        addedCount: onlyNew.length
+      };
+    }
+
+    // Permite selecionar um ou múltiplos arquivos JSON para restauração em partes
+    const hiddenJsonInput = document.getElementById("hidden-json-input");
+    hiddenJsonInput.setAttribute("multiple", "multiple");
+
+    hiddenJsonInput.addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+
+      try {
+        showToast(`Lendo e validando ${files.length} arquivo(s)...`);
+        const parsedParts = [];
+        for (const file of files) {
+          const validPart = await parseAndValidateBackupFile(file);
+          parsedParts.push(validPart);
+        }
+
+        // Valida sequência e integridade antes de pedir confirmação ao usuário
+        validateChunkSequence(parsedParts, jsonImportMode);
+
+        const totalObrasNoPacote = parsedParts.reduce((acc, p) => acc + p.obras.length, 0);
+
+        if (jsonImportMode === "replace") {
+          const ok = confirm(
+            `Substituir biblioteca atual por ${totalObrasNoPacote} obra(s) de ${parsedParts.length} arquivo(s)?`
+          );
+          if (!ok) return;
+        }
+
+        const resultado = await applyRestoredChunksSafely(parsedParts, jsonImportMode);
+
+        if (resultado.mode === "replace") {
+          showToast(`Backup restaurado: ${resultado.totalImported} obra(s) em ${parsedParts.length} arquivo(s)!`);
+        } else if (resultado.mode === "merge") {
+          showToast(`Mesclado: ${resultado.updatedCount} atualizada(s), ${resultado.addedCount} nova(s).`);
+        } else {
+          showToast(`${resultado.addedCount} obra(s) nova(s) adicionada(s).`);
+        }
+
+        applyPrefs();
         document.getElementById("modal-settings").classList.remove("open");
         render();
       } catch (err) {
-        alert("Erro ao ler JSON: " + err.message);
+        console.error(err);
+        alert("Erro ao restaurar JSON (nenhum dado existente foi alterado): " + err.message);
       } finally {
         e.target.value = "";
       }
@@ -2842,25 +3391,19 @@
 
     const exportFullBackup = async () => {
       try {
-        const timestamp = new Date().toISOString();
-        const mode = await downloadJson({
-          formato: "LARYVAS_BACKUP",
-          versao: 4,
-          criadoEm: timestamp,
-          obras,
-          lixeira
-        }, `LARYVAS-backup-${timestamp.slice(0, 10)}.json`);
+        const res = await exportObrasInSizeChunks({
+          listaObras: obras,
+          prefixoArquivo: "LARYVAS-backup",
+          filtro: null,
+          updateLastBackup: true
+        });
 
-        prefs.lastBackupAt = timestamp;
-        await persistAll();
-        renderBackupBanner();
-
-        if (mode === "shared") {
-          showToast("Escolha onde salvar ou compartilhar o backup JSON!");
-        } else if (mode === "documents") {
-          showToast("Backup salvo em Documentos/LARYVAS!");
+        if (res.deliveryMode === "shared") {
+          showToast(`Gerada(s) ${res.totalPartes} parte(s). Salve ou compartilhe cada uma!${describeOversizedParts(res.oversizedParts)}`);
+        } else if (res.deliveryMode === "documents") {
+          showToast(`Backup salvo em Documentos/LARYVAS (${res.totalPartes} parte(s)).${describeOversizedParts(res.oversizedParts)}`);
         } else {
-          showToast("Backup completo baixado!");
+          showToast(`Backup completo exportado em ${res.totalPartes} parte(s)!${describeOversizedParts(res.oversizedParts)}`);
         }
       } catch (err) {
         console.error(err);
@@ -2878,16 +3421,16 @@
       const val = document.getElementById("partial-export-value").value;
       if (!val) return showToast("Nenhuma opção disponível para exportar.");
       const subset = type === "categoria"
-        ? obras.filter(o => (o.categorias || []).includes(val))
-        : obras.filter(o => o.status === val);
+        ? obras.filter((o) => (o.categorias || []).includes(val))
+        : obras.filter((o) => o.status === val);
       try {
-        await downloadJson({
-          formato: "LARYVAS_PARCIAL",
+        const res = await exportObrasInSizeChunks({
+          listaObras: subset,
+          prefixoArquivo: `LARYVAS-${type}-${normalizeKey(val).replace(/\s+/g, "-")}`,
           filtro: { tipo: type, valor: val },
-          criadoEm: new Date().toISOString(),
-          obras: subset
-        }, `LARYVAS-${type}-${normalizeKey(val).replace(/\s+/g, "-")}.json`);
-        showToast(`Exportadas ${subset.length} obra(s) de ${val}.`);
+          updateLastBackup: false
+        });
+        showToast(`Exportadas ${subset.length} obra(s) de ${val} em ${res.totalPartes} parte(s).${describeOversizedParts(res.oversizedParts)}`);
       } catch (err) {
         console.error(err);
         showToast("Erro na exportação parcial: " + (err && err.message ? err.message : err));
