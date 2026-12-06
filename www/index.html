@@ -1689,7 +1689,7 @@
     </div>
   </div>
 
-  <input type="file" id="hidden-json-input" accept=".json,application/json" style="display:none" />
+  <input type="file" id="hidden-json-input" accept=".zip,.json,application/zip,application/json" style="display:none" />
   <!-- Modal Escolher Navegador / Scan ao Ler -->
   <div class="modal-backdrop" id="modal-read-choice">
     <div class="modal-card">
@@ -2623,6 +2623,22 @@
       });
     }
 
+    const RESTORE_BATCH_SIZE = 50;
+
+    function generateBackupId() {
+      return "bkp_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+    }
+
+    function buildSafePrefsSnapshot() {
+      return {
+        theme: prefs.theme === "light" ? "light" : "dark",
+        accent: ACCENTS[prefs.accent] ? prefs.accent : "roxo",
+        columns: Math.min(6, Math.max(2, Number(prefs.columns) || 3)),
+        reminderDays: Number(prefs.reminderDays) || 7,
+        readActionMode: prefs.readActionMode === "direct" ? "direct" : "ask"
+      };
+    }
+
     function isCapacitorNative() {
       return Boolean(
         window.Capacitor &&
@@ -2639,163 +2655,266 @@
       };
     }
 
-    // Limite alvo por parte (~2,5 MB em bytes UTF-8), ajustável após testes
-    const BACKUP_MAX_BYTES = Math.floor(2.5 * 1024 * 1024);
-    const RESTORE_BATCH_SIZE = 15;
-
-    function estimateUtf8Bytes(str) {
-      if (!str) return 0;
-      if (typeof TextEncoder !== "undefined") {
-        return new TextEncoder().encode(str).length;
+    // Gerador ZIP puro em JavaScript (formato ZIP padrão com CRC32, sem dependências externas)
+    const _crc32Table = (() => {
+      const tbl = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) {
+          c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        }
+        tbl[i] = c >>> 0;
       }
-      return str.length * 2;
+      return tbl;
+    })();
+
+    function crc32Bytes(u8) {
+      let crc = 0xffffffff;
+      for (let i = 0; i < u8.length; i++) {
+        crc = _crc32Table[(crc ^ u8[i]) & 0xff] ^ (crc >>> 8);
+      }
+      return (crc ^ 0xffffffff) >>> 0;
     }
 
-    function generateBackupId() {
-      return `bkp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    function buildZipUint8Array(filesList) {
+      // filesList: Array<{ name: string, data: Uint8Array }>
+      const encoder = new TextEncoder();
+      const localChunks = [];
+      const centralChunks = [];
+      let offset = 0;
+
+      for (const file of filesList) {
+        const nameBytes = encoder.encode(file.name);
+        const dataBytes = file.data instanceof Uint8Array ? file.data : encoder.encode(String(file.data || ""));
+        const crc = crc32Bytes(dataBytes);
+        const size = dataBytes.length;
+
+        // Local file header (30 bytes + name)
+        const localHdr = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(localHdr.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(6, 0x0800, true); // UTF-8
+        lv.setUint16(8, 0, true);      // STORE (0)
+        lv.setUint16(10, 0, true);
+        lv.setUint16(12, 0x0021, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, size, true);
+        lv.setUint32(22, size, true);
+        lv.setUint16(26, nameBytes.length, true);
+        lv.setUint16(28, 0, true);
+        localHdr.set(nameBytes, 30);
+
+        localChunks.push(localHdr, dataBytes);
+
+        // Central directory header (46 bytes + name)
+        const cenHdr = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(cenHdr.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x0800, true);
+        cv.setUint16(10, 0, true);
+        cv.setUint16(12, 0, true);
+        cv.setUint16(14, 0x0021, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, size, true);
+        cv.setUint32(24, size, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint16(30, 0, true);
+        cv.setUint16(32, 0, true);
+        cv.setUint16(34, 0, true);
+        cv.setUint16(36, 0, true);
+        cv.setUint32(38, 0, true);
+        cv.setUint32(42, offset, true);
+        cenHdr.set(nameBytes, 46);
+
+        centralChunks.push(cenHdr);
+        offset += localHdr.length + dataBytes.length;
+      }
+
+      let centralSize = 0;
+      for (const c of centralChunks) centralSize += c.length;
+
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(4, 0, true);
+      ev.setUint16(6, 0, true);
+      ev.setUint16(8, filesList.length, true);
+      ev.setUint16(10, filesList.length, true);
+      ev.setUint32(12, centralSize, true);
+      ev.setUint32(16, offset, true);
+      ev.setUint16(20, 0, true);
+
+      const totalLen = offset + centralSize + 22;
+      const out = new Uint8Array(totalLen);
+      let pos = 0;
+      for (const chunk of localChunks) { out.set(chunk, pos); pos += chunk.length; }
+      for (const chunk of centralChunks) { out.set(chunk, pos); pos += chunk.length; }
+      out.set(eocd, pos);
+      return out;
     }
 
-    function buildSafePrefsSnapshot() {
-      return {
-        theme: prefs.theme || "dark",
-        accent: prefs.accent || "roxo",
-        columns: Number(prefs.columns) || 3,
-        reminderDays: Number(prefs.reminderDays) || 7,
-        readActionMode: prefs.readActionMode || "ask",
-        lastOpenedId: prefs.lastOpenedId || null
-      };
+    function uint8ToBase64(u8) {
+      let bin = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < u8.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+      }
+      return btoa(bin);
     }
 
-    function buildChunkPayload({
-      backupId,
-      parte,
-      totalPartes = null,
-      obrasFatia,
-      isFirstPart,
-      dataIso,
-      timestamp,
-      filtro = null
-    }) {
-      const payload = {
-        formato: filtro ? "LARYVAS_PARCIAL_CHUNKS" : "LARYVAS_BACKUP_CHUNKS",
-        versao: 6,
-        backupId,
-        parte,
-        ...(totalPartes !== null ? { totalPartes } : {}),
-        isPrimeiraParte: Boolean(isFirstPart),
-        data: dataIso,
-        criadoEm: timestamp,
-        ...(filtro ? { filtro } : {}),
-        ...(isFirstPart ? {
-          categoriasCustom: Array.isArray(categoriasCustom) ? categoriasCustom : [],
-          prefs: buildSafePrefsSnapshot(),
-          lixeira: Array.isArray(lixeira) ? lixeira : []
-        } : {}),
-        obras: obrasFatia
-      };
-      return JSON.stringify(payload);
+    function base64ToUint8(b64) {
+      const clean = String(b64 || "").replace(/\s+/g, "");
+      const bin = atob(clean);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
     }
 
-    /**
-     * Calcula previamente as faixas (índices início/fim) sem armazenar
-     * strings JSON gigantes, para saber o `totalPartes` antes de gerar cada arquivo.
-     * Garante que mesmo uma única obra muito pesada (> 2,5 MB) sempre avança `end` e `cursor`
-     * sem nunca entrar em loop infinito.
-     */
-    async function exportObrasInSizeChunks({ listaObras, prefixoArquivo, filtro = null, updateLastBackup = false }) {
+    function extractZipFilesInJs(u8) {
+      // Parser ZIP padrão (STORE e DEFLATE via DecompressionStream quando disponível)
+      const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const decoder = new TextDecoder("utf-8");
+      const files = [];
+      let pos = 0;
+
+      while (pos + 30 <= u8.length) {
+        const sig = view.getUint32(pos, true);
+        if (sig !== 0x04034b50) break;
+        const method = view.getUint16(pos + 8, true);
+        const compSize = view.getUint32(pos + 18, true);
+        const nameLen = view.getUint16(pos + 26, true);
+        const extraLen = view.getUint16(pos + 28, true);
+        const nameStart = pos + 30;
+        const nameEnd = nameStart + nameLen;
+        const dataStart = nameEnd + extraLen;
+        const dataEnd = dataStart + compSize;
+        if (dataEnd > u8.length) break;
+
+        const name = decoder.decode(u8.subarray(nameStart, nameEnd));
+        const rawEntry = u8.subarray(dataStart, dataEnd);
+        if (!name.endsWith("/")) {
+          files.push({ name, method, raw: rawEntry });
+        }
+        pos = dataEnd;
+      }
+      return files;
+    }
+
+    async function decodeZipEntriesToTextList(u8) {
+      const entries = extractZipFilesInJs(u8);
+      const decoder = new TextDecoder("utf-8");
+      const results = [];
+
+      for (const entry of entries) {
+        if (entry.method === 0) {
+          results.push({ name: entry.name, text: decoder.decode(entry.raw) });
+        } else if (entry.method === 8 && typeof DecompressionStream !== "undefined") {
+          const ds = new DecompressionStream("deflate-raw");
+          const writer = ds.writable.getWriter();
+          writer.write(entry.raw);
+          writer.close();
+          const buf = await new Response(ds.readable).arrayBuffer();
+          results.push({ name: entry.name, text: decoder.decode(new Uint8Array(buf)) });
+        } else {
+          throw new Error(`Entrada "${entry.name}" usa compressão não suportada neste ambiente.`);
+        }
+      }
+      return results;
+    }
+
+    function hasAndroidBridgeSaveFile() {
+      return Boolean(window.Android && typeof window.Android.saveBackupFile === "function");
+    }
+
+    function saveZipViaAndroidBridge(fileName, zipBytes) {
+      return new Promise((resolve, reject) => {
+        const b64 = uint8ToBase64(zipBytes);
+        window.__onNativeBackupSaved = (res) => {
+          window.__onNativeBackupSaved = null;
+          if (res && res.ok) resolve(res);
+          else reject(new Error((res && res.error) || "Falha ao salvar ZIP no Android."));
+        };
+        try {
+          window.Android.saveBackupFile(fileName, "application/zip", b64);
+        } catch (err) {
+          window.__onNativeBackupSaved = null;
+          reject(err);
+        }
+      });
+    }
+
+    async function exportSingleZipBackup({ listaObras, prefixoArquivo, filtro = null, updateLastBackup = false }) {
       const timestamp = new Date().toISOString();
       const dataIso = timestamp.slice(0, 10);
       const backupId = generateBackupId();
       const obrasOrigem = Array.isArray(listaObras) ? listaObras : [];
+      const lixeiraSnapshot = filtro ? [] : (Array.isArray(lixeira) ? lixeira : []);
+      const categoriasSnapshot = Array.isArray(categoriasCustom) ? categoriasCustom : [];
+      const prefsSnapshot = buildSafePrefsSnapshot();
 
-      const ranges = [];
-      let cursor = 0;
+      const manifestObj = {
+        formato: filtro ? "LARYVAS_PARCIAL_ZIP" : "LARYVAS_BACKUP_ZIP",
+        versao: 7,
+        backupId,
+        data: dataIso,
+        criadoEm: timestamp,
+        ...(filtro ? { filtro } : {}),
+        resumo: {
+          obras: obrasOrigem.length,
+          categorias: categoriasSnapshot.length,
+          lixeira: lixeiraSnapshot.length
+        },
+        categoriasCustom: categoriasSnapshot,
+        prefs: prefsSnapshot,
+        lixeira: lixeiraSnapshot,
+        obras: obrasOrigem
+      };
 
-      if (obrasOrigem.length === 0) {
-        ranges.push({ start: 0, end: 0 });
-      } else {
-        while (cursor < obrasOrigem.length) {
-          const partNum = ranges.length + 1;
-          const isFirstPart = partNum === 1;
-          const start = cursor;
-          let end = cursor;
+      const encoder = new TextEncoder();
+      const jsonBytes = encoder.encode(JSON.stringify(manifestObj));
+      const horaIso = timestamp.slice(11, 19).replace(/:/g, "");
+      const zipFileName = `${prefixoArquivo}-${dataIso}-${horaIso}.zip`;
+      const zipBytes = buildZipUint8Array([
+        { name: "backup.json", data: jsonBytes }
+      ]);
 
-          while (end < obrasOrigem.length) {
-            const candidateEnd = end + 1;
-            const testeFatia = obrasOrigem.slice(start, candidateEnd);
-            // Usa totalPartes placeholder (999) para estimativa segura de tamanho
-            const jsonTeste = buildChunkPayload({
-              backupId,
-              parte: partNum,
-              totalPartes: 999,
-              obrasFatia: testeFatia,
-              isFirstPart,
-              dataIso,
-              timestamp,
-              filtro
-            });
-            const bytesTeste = estimateUtf8Bytes(jsonTeste);
-
-            if (candidateEnd - start > 1 && bytesTeste > BACKUP_MAX_BYTES) {
-              break;
-            }
-
-            end = candidateEnd;
-
-            // Se apenas 1 obra já ultrapassa o limite, isola essa obra na parte atual e avança
-            if (end - start === 1 && bytesTeste > BACKUP_MAX_BYTES) {
-              break;
-            }
-          }
-
-          if (end <= start) {
-            end = Math.min(obrasOrigem.length, start + 1);
-          }
-
-          ranges.push({ start, end });
-          cursor = end;
-        }
-      }
-
-      const totalPartes = ranges.length;
       let deliveryMode = "browser";
-      const oversizedParts = [];
-
-      for (let idx = 0; idx < totalPartes; idx++) {
-        const partNum = idx + 1;
-        const isFirstPart = partNum === 1;
-        const { start, end } = ranges[idx];
-        let fatia = obrasOrigem.slice(start, end);
-
-        let jsonCompacto = buildChunkPayload({
-          backupId,
-          parte: partNum,
-          totalPartes,
-          obrasFatia: fatia,
-          isFirstPart,
-          dataIso,
-          timestamp,
-          filtro
+      if (hasAndroidBridgeSaveFile()) {
+        await saveZipViaAndroidBridge(zipFileName, zipBytes);
+        deliveryMode = "android-downloads";
+      } else if (isCapacitorNative()) {
+        const { Filesystem, Share } = getCapacitorPlugins();
+        if (!Filesystem) {
+          throw new Error("Plugin @capacitor/filesystem não encontrado.");
+        }
+        const writeResult = await Filesystem.writeFile({
+          path: zipFileName,
+          data: uint8ToBase64(zipBytes),
+          directory: "CACHE"
         });
-
-        const filename = totalPartes === 1
-          ? `${prefixoArquivo}-${dataIso}.json`
-          : `${prefixoArquivo}-${dataIso}-parte-${partNum}-de-${totalPartes}.json`;
-
-        const partBytes = estimateUtf8Bytes(jsonCompacto);
-        if (partBytes > BACKUP_MAX_BYTES) {
-          oversizedParts.push({ filename, bytes: partBytes });
+        if (Share && typeof Share.share === "function") {
+          await Share.share({
+            title: zipFileName,
+            text: "Backup único do LARYVAS",
+            url: writeResult.uri,
+            dialogTitle: "Salvar backup ZIP"
+          });
+          deliveryMode = "shared";
+        } else {
+          deliveryMode = "documents";
         }
-
-        deliveryMode = await downloadJsonString(jsonCompacto, filename);
-
-        // Libera referências antes de gerar a próxima parte
-        jsonCompacto = null;
-        fatia = null;
-
-        if (idx < totalPartes - 1) {
-          await new Promise((r) => setTimeout(r, 450));
-        }
+      } else {
+        const blob = new Blob([zipBytes], { type: "application/zip" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = zipFileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 3000);
+        deliveryMode = "browser";
       }
 
       if (updateLastBackup) {
@@ -2804,13 +2923,19 @@
         renderBackupBanner();
       }
 
-      return { totalPartes, deliveryMode, oversizedParts };
-    }
-
-    function describeOversizedParts(oversizedParts = []) {
-      if (!oversizedParts.length) return "";
-      const names = oversizedParts.map((part) => part.filename).join(", ");
-      return ` Atenção: ${oversizedParts.length} parte(s) ultrapassaram 2,5 MB porque contêm obra(s) individual(is) muito grande(s): ${names}.`;
+      const kbSize = Math.max(1, Math.round(zipBytes.length / 1024));
+      return {
+        zipFileName,
+        deliveryMode,
+        totalPartes: 1,
+        oversizedParts: [],
+        resumo: {
+          obras: obrasOrigem.length,
+          categorias: categoriasSnapshot.length,
+          lixeira: lixeiraSnapshot.length,
+          kbSize
+        }
+      };
     }
 
     async function downloadJsonString(jsonText, filename) {
@@ -2919,11 +3044,25 @@
     }
 
     async function parseAndValidateBackupFile(file) {
-      const text = await file.text();
+      let text = "";
+      const isZip = file.name.toLowerCase().endsWith(".zip") || file.type === "application/zip";
+      if (isZip) {
+        const ab = await file.arrayBuffer();
+        const u8 = new Uint8Array(ab);
+        const entries = await decodeZipEntriesToTextList(u8);
+        const jsonEntry = entries.find((e) => e.name.toLowerCase().endsWith(".json"));
+        if (!jsonEntry) {
+          throw new Error(`O arquivo ZIP "${file.name}" não contém um backup.json válido.`);
+        }
+        text = jsonEntry.text;
+      } else {
+        text = await file.text();
+      }
       const parsed = JSON.parse(text);
       if (!parsed || typeof parsed !== "object") {
         throw new Error(`O ficheiro "${file.name}" não contém um objeto JSON válido.`);
       }
+      const isSingleZipBackup = String(parsed.formato || "").endsWith("_ZIP");
 
       const rawObras = Array.isArray(parsed)
         ? parsed
@@ -2966,12 +3105,14 @@
         totalPartes: validTotalPartes,
         hasInvalidTotalPartesField: hasTotalPartesField && validTotalPartes === null,
         isPrimeiraParte: Boolean(parsed.isPrimeiraParte) || validParte === 1,
-        isChunkedFormat: Boolean(
+        // ZIPs atuais contêm o backup inteiro em um único backup.json.
+        // Apesar de terem backupId, não são backups divididos em partes.
+        isChunkedFormat: Boolean(!isSingleZipBackup && (
           parsed.backupId ||
           hasTotalPartesField ||
           parsed.parte !== undefined ||
           String(parsed.formato || "").includes("CHUNKS")
-        ),
+        )),
         obras: obrasNormalizadas,
         lixeira: lixeiraNormalizada,
         hasCategoriasField,
@@ -3391,20 +3532,17 @@
 
     const exportFullBackup = async () => {
       try {
-        const res = await exportObrasInSizeChunks({
+        showToast("Preparando backup único em ZIP...");
+        const res = await exportSingleZipBackup({
           listaObras: obras,
           prefixoArquivo: "LARYVAS-backup",
           filtro: null,
           updateLastBackup: true
         });
-
-        if (res.deliveryMode === "shared") {
-          showToast(`Gerada(s) ${res.totalPartes} parte(s). Salve ou compartilhe cada uma!${describeOversizedParts(res.oversizedParts)}`);
-        } else if (res.deliveryMode === "documents") {
-          showToast(`Backup salvo em Documentos/LARYVAS (${res.totalPartes} parte(s)).${describeOversizedParts(res.oversizedParts)}`);
-        } else {
-          showToast(`Backup completo exportado em ${res.totalPartes} parte(s)!${describeOversizedParts(res.oversizedParts)}`);
-        }
+        const r = res.resumo;
+        showToast(
+          `Backup concluído (${res.zipFileName} • ${r.kbSize} KB): ${r.obras} obra(s), ${r.categorias} categoria(s) e ${r.lixeira} na lixeira.`
+        );
       } catch (err) {
         console.error(err);
         showToast("Erro ao gerar backup: " + (err && err.message ? err.message : err));
@@ -3424,13 +3562,15 @@
         ? obras.filter((o) => (o.categorias || []).includes(val))
         : obras.filter((o) => o.status === val);
       try {
-        const res = await exportObrasInSizeChunks({
+        const res = await exportSingleZipBackup({
           listaObras: subset,
           prefixoArquivo: `LARYVAS-${type}-${normalizeKey(val).replace(/\s+/g, "-")}`,
           filtro: { tipo: type, valor: val },
           updateLastBackup: false
         });
-        showToast(`Exportadas ${subset.length} obra(s) de ${val} em ${res.totalPartes} parte(s).${describeOversizedParts(res.oversizedParts)}`);
+        showToast(
+          `Exportação concluída (${res.zipFileName}): ${subset.length} obra(s) de ${val} (${res.resumo.kbSize} KB).`
+        );
       } catch (err) {
         console.error(err);
         showToast("Erro na exportação parcial: " + (err && err.message ? err.message : err));
