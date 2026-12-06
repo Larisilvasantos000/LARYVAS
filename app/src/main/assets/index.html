@@ -2838,7 +2838,50 @@
       );
     }
 
+    // Diagnóstico temporário do backup: grava apenas a última etapa em localStorage.
+    const LARYVAS_BACKUP_DIAG_KEY = "laryvas_backup_diag_v1";
+
+    function setBackupDiagnostic(stage, details = {}) {
+      try {
+        const memory = performance && performance.memory
+          ? {
+              usedJSHeapSize: performance.memory.usedJSHeapSize,
+              totalJSHeapSize: performance.memory.totalJSHeapSize,
+              jsHeapSizeLimit: performance.memory.jsHeapSizeLimit
+            }
+          : null;
+        localStorage.setItem(LARYVAS_BACKUP_DIAG_KEY, JSON.stringify({
+          stage,
+          at: new Date().toISOString(),
+          details,
+          memory
+        }));
+      } catch (_) {}
+    }
+
+    function showPreviousBackupDiagnostic() {
+      try {
+        const raw = localStorage.getItem(LARYVAS_BACKUP_DIAG_KEY);
+        if (!raw) return;
+        const info = JSON.parse(raw);
+        if (!info || !info.stage || info.stage === "concluido") return;
+        const details = info.details ? JSON.stringify(info.details) : "{}";
+        setTimeout(() => {
+          alert(
+            "DIAGNÓSTICO LARYVAS\\n\\n" +
+            "Última etapa registrada: " + info.stage + "\\n" +
+            "Horário: " + (info.at || "não informado") + "\\n" +
+            "Detalhes: " + details + "\\n\\n" +
+            "Tire um print desta mensagem e envie."
+          );
+        }, 1200);
+      } catch (_) {}
+    }
+
+    window.addEventListener("load", showPreviousBackupDiagnostic);
+
     async function saveZipViaAndroidBridge(fileName, zipBytes) {
+      setBackupDiagnostic("envio-android-iniciado", { zipBytes: zipBytes.length });
       return new Promise((resolve, reject) => {
         window.__onNativeBackupSaved = (res) => {
           window.__onNativeBackupSaved = null;
@@ -2848,15 +2891,21 @@
         (async () => {
           try {
             if (hasAndroidBridgeChunkedSave()) {
+              setBackupDiagnostic("android-iniciando-arquivo", { zipBytes: zipBytes.length });
               window.Android.beginBackupFile(fileName, "application/zip");
               const byteStep = 131072; // 128 KB de bytes -> ~174 KB em Base64 por chamada
               for (let i = 0; i < zipBytes.length; i += byteStep) {
                 const slice = zipBytes.subarray(i, Math.min(i + byteStep, zipBytes.length));
                 window.Android.appendBackupChunk(uint8ToBase64(slice));
+                setBackupDiagnostic("android-enviando-partes", {
+                  enviados: Math.min(i + byteStep, zipBytes.length),
+                  total: zipBytes.length
+                });
                 if (i + byteStep < zipBytes.length) {
                   await new Promise((r) => setTimeout(r, 0));
                 }
               }
+              setBackupDiagnostic("android-finalizando-arquivo", { zipBytes: zipBytes.length });
               window.Android.finishBackupFile();
             } else {
               const b64 = uint8ToBase64(zipBytes);
@@ -2871,6 +2920,10 @@
     }
 
     async function exportSingleZipBackup({ listaObras, prefixoArquivo, filtro = null, updateLastBackup = false }) {
+      setBackupDiagnostic("inicio-exportacao", {
+        obras: Array.isArray(listaObras) ? listaObras.length : 0,
+        filtro: Boolean(filtro)
+      });
       const timestamp = new Date().toISOString();
       const dataIso = timestamp.slice(0, 10);
       const backupId = generateBackupId();
@@ -2878,101 +2931,101 @@
       const lixeiraSnapshot = filtro ? [] : (Array.isArray(lixeira) ? lixeira : []);
       const categoriasSnapshot = Array.isArray(categoriasCustom) ? categoriasCustom : [];
       const prefsSnapshot = buildSafePrefsSnapshot();
-      const horaIso = timestamp.slice(11, 19).replace(/:/g, "");
-      const zipFileName = `${prefixoArquivo}-${dataIso}-${horaIso}.zip`;
-      const manifestHeader = {
+
+      setBackupDiagnostic("dados-separados", {
+        obras: obrasOrigem.length,
+        lixeira: lixeiraSnapshot.length,
+        categorias: categoriasSnapshot.length
+      });
+
+      const manifestObj = {
         formato: filtro ? "LARYVAS_PARCIAL_ZIP" : "LARYVAS_BACKUP_ZIP",
         versao: 7,
         backupId,
         data: dataIso,
         criadoEm: timestamp,
         ...(filtro ? { filtro } : {}),
-        resumo: { obras: obrasOrigem.length, categorias: categoriasSnapshot.length, lixeira: lixeiraSnapshot.length },
+        resumo: {
+          obras: obrasOrigem.length,
+          categorias: categoriasSnapshot.length,
+          lixeira: lixeiraSnapshot.length
+        },
         categoriasCustom: categoriasSnapshot,
         prefs: prefsSnapshot,
-        lixeira: lixeiraSnapshot
+        lixeira: lixeiraSnapshot,
+        obras: obrasOrigem
       };
 
-      // Android: serializa uma obra por vez e grava o JSON diretamente no ZIP nativo.
-      if (window.Android &&
-          typeof window.Android.beginStreamingZip === "function" &&
-          typeof window.Android.appendStreamingJson === "function" &&
-          typeof window.Android.finishStreamingZip === "function") {
-        await new Promise((resolve, reject) => {
-          let settled = false;
-          window.__onNativeBackupSaved = (res) => {
-            if (settled) return;
-            settled = true;
-            window.__onNativeBackupSaved = null;
-            if (res && res.ok) resolve(res);
-            else reject(new Error((res && res.error) || "Falha ao salvar ZIP no Android."));
-          };
-          try {
-            window.Android.beginStreamingZip(zipFileName);
-            const header = JSON.stringify(manifestHeader);
-            window.Android.appendStreamingJson(header.slice(0, -1) + ',"obras":[');
-            (async () => {
-              try {
-                for (let i = 0; i < obrasOrigem.length; i++) {
-                  const obraJson = JSON.stringify(obrasOrigem[i]);
-                  window.Android.appendStreamingJson((i ? "," : "") + obraJson);
-                  if (i % 10 === 9) await new Promise(r => setTimeout(r, 0));
-                }
-                window.Android.appendStreamingJson("]}");
-                window.Android.finishStreamingZip();
-              } catch (err) {
-                window.__onNativeBackupSaved = null;
-                settled = true;
-                reject(err);
-              }
-            })();
-          } catch (err) {
-            window.__onNativeBackupSaved = null;
-            reject(err);
-          }
-        });
-
-        if (updateLastBackup) {
-          prefs.lastBackupAt = timestamp;
-          await persistAll();
-          renderBackupBanner();
-        }
-        return {
-          zipFileName,
-          deliveryMode: "android-downloads",
-          totalPartes: 1,
-          oversizedParts: [],
-          resumo: { obras: obrasOrigem.length, categorias: categoriasSnapshot.length, lixeira: lixeiraSnapshot.length, kbSize: 0 }
-        };
-      }
-
-      // Fallback para navegador/Capacitor: mantém o método anterior.
-      const manifestObj = { ...manifestHeader, obras: obrasOrigem };
+      setBackupDiagnostic("antes-json-stringify", { obras: obrasOrigem.length });
+      const jsonText = JSON.stringify(manifestObj);
+      setBackupDiagnostic("json-stringify-concluido", { caracteres: jsonText.length });
       const encoder = new TextEncoder();
-      const jsonBytes = encoder.encode(JSON.stringify(manifestObj));
-      const zipBytes = buildZipUint8Array([{ name: "backup.json", data: jsonBytes }]);
+      const jsonBytes = encoder.encode(jsonText);
+      setBackupDiagnostic("json-convertido-em-bytes", { jsonBytes: jsonBytes.length });
+      const horaIso = timestamp.slice(11, 19).replace(/:/g, "");
+      const zipFileName = `${prefixoArquivo}-${dataIso}-${horaIso}.zip`;
+      setBackupDiagnostic("antes-de-montar-zip", { jsonBytes: jsonBytes.length });
+      const zipBytes = buildZipUint8Array([
+        { name: "backup.json", data: jsonBytes }
+      ]);
+      setBackupDiagnostic("zip-montado", { zipBytes: zipBytes.length });
+
       let deliveryMode = "browser";
       if (hasAndroidBridgeSaveFile()) {
         await saveZipViaAndroidBridge(zipFileName, zipBytes);
         deliveryMode = "android-downloads";
       } else if (isCapacitorNative()) {
         const { Filesystem, Share } = getCapacitorPlugins();
-        if (!Filesystem) throw new Error("Plugin @capacitor/filesystem não encontrado.");
-        const writeResult = await Filesystem.writeFile({ path: zipFileName, data: uint8ToBase64(zipBytes), directory: "CACHE" });
+        if (!Filesystem) {
+          throw new Error("Plugin @capacitor/filesystem não encontrado.");
+        }
+        const writeResult = await Filesystem.writeFile({
+          path: zipFileName,
+          data: uint8ToBase64(zipBytes),
+          directory: "CACHE"
+        });
         if (Share && typeof Share.share === "function") {
-          await Share.share({ title: zipFileName, text: "Backup único do LARYVAS", url: writeResult.uri, dialogTitle: "Salvar backup ZIP" });
+          await Share.share({
+            title: zipFileName,
+            text: "Backup único do LARYVAS",
+            url: writeResult.uri,
+            dialogTitle: "Salvar backup ZIP"
+          });
           deliveryMode = "shared";
-        } else deliveryMode = "documents";
+        } else {
+          deliveryMode = "documents";
+        }
       } else {
         const blob = new Blob([zipBytes], { type: "application/zip" });
         const url = URL.createObjectURL(blob);
-        const a = document.createElement("a"); a.href = url; a.download = zipFileName; a.click();
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = zipFileName;
+        a.click();
         setTimeout(() => URL.revokeObjectURL(url), 3000);
         deliveryMode = "browser";
       }
-      if (updateLastBackup) { prefs.lastBackupAt = timestamp; await persistAll(); renderBackupBanner(); }
+
+      if (updateLastBackup) {
+        prefs.lastBackupAt = timestamp;
+        await persistAll();
+        renderBackupBanner();
+      }
+
       const kbSize = Math.max(1, Math.round(zipBytes.length / 1024));
-      return { zipFileName, deliveryMode, totalPartes: 1, oversizedParts: [], resumo: { obras: obrasOrigem.length, categorias: categoriasSnapshot.length, lixeira: lixeiraSnapshot.length, kbSize } };
+      setBackupDiagnostic("concluido", { zipBytes: zipBytes.length, kbSize });
+      return {
+        zipFileName,
+        deliveryMode,
+        totalPartes: 1,
+        oversizedParts: [],
+        resumo: {
+          obras: obrasOrigem.length,
+          categorias: categoriasSnapshot.length,
+          lixeira: lixeiraSnapshot.length,
+          kbSize
+        }
+      };
     }
 
     async function downloadJsonString(jsonText, filename) {
@@ -3581,6 +3634,9 @@
           `Backup concluído (${res.zipFileName} • ${r.kbSize} KB): ${r.obras} obra(s), ${r.categorias} categoria(s) e ${r.lixeira} na lixeira.`
         );
       } catch (err) {
+        setBackupDiagnostic("erro-capturado", {
+          message: err && err.message ? err.message : String(err)
+        });
         console.error(err);
         showToast("Erro ao gerar backup: " + (err && err.message ? err.message : err));
       }
