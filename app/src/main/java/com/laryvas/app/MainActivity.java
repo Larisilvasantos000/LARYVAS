@@ -21,10 +21,13 @@ import android.widget.Toast;
 import android.util.Base64;
 import android.Manifest;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 
@@ -36,12 +39,15 @@ public class MainActivity extends Activity {
 
     private String pendingFileName = null;
     private String pendingMimeType = null;
-    private byte[] pendingBytes = null;
+    private File pendingTempFile = null;
     private boolean awaitingPermissionResult = false;
 
-    private ByteArrayOutputStream streamingBuffer = null;
-    private String streamingFileName = null;
-    private String streamingMimeType = null;
+    private FileOutputStream stagingOut = null;
+    private ZipOutputStream streamingZipOut = null;
+    private File stagingFile = null;
+    private String stagingFileName = null;
+    private String stagingMimeType = null;
+    private long stagingByteCount = 0L;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -149,7 +155,10 @@ public class MainActivity extends Activity {
         return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void writeBytesNow(String safeName, String safeMime, byte[] data) throws Exception {
+    private void copyFileToDownloads(File srcFile, String safeName, String safeMime) throws Exception {
+        if (srcFile == null || !srcFile.exists()) {
+            throw new Exception("Arquivo temporário de backup não encontrado.");
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentValues values = new ContentValues();
             values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
@@ -157,9 +166,14 @@ public class MainActivity extends Activity {
             values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
             Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
             if (uri == null) throw new Exception("Não foi possível criar o arquivo em Downloads.");
-            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+            try (InputStream in = new FileInputStream(srcFile);
+                 OutputStream out = getContentResolver().openOutputStream(uri)) {
                 if (out == null) throw new Exception("Não foi possível abrir o fluxo de escrita.");
-                out.write(data);
+                byte[] buf = new byte[16384];
+                int len;
+                while ((len = in.read(buf)) > 0) {
+                    out.write(buf, 0, len);
+                }
                 out.flush();
             }
         } else {
@@ -168,14 +182,25 @@ public class MainActivity extends Activity {
                 throw new Exception("Não foi possível acessar a pasta Downloads.");
             }
             File outFile = new File(downloadsDir, safeName);
-            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                fos.write(data);
+            try (InputStream in = new FileInputStream(srcFile);
+                 FileOutputStream fos = new FileOutputStream(outFile)) {
+                byte[] buf = new byte[16384];
+                int len;
+                while ((len = in.read(buf)) > 0) {
+                    fos.write(buf, 0, len);
+                }
                 fos.flush();
             }
         }
     }
 
-    private void finalizeSavedBackup(String fileName, int byteLen) {
+    private void deleteQuietly(File f) {
+        if (f != null && f.exists()) {
+            try { f.delete(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void finalizeSavedBackup(String fileName, long byteLen) {
         runOnUiThread(() -> Toast.makeText(
             MainActivity.this,
             "Backup salvo em Downloads: " + fileName,
@@ -194,16 +219,17 @@ public class MainActivity extends Activity {
         notifyJs("window.__onNativeBackupSaved && window.__onNativeBackupSaved({ ok: false, error: '" + escapeJsString(safeMsg) + "' });");
     }
 
-    private boolean tryQueueOrSaveBytesToDownloads(String fileName, String mimeType, byte[] data) throws Exception {
+    private boolean tryQueueOrSaveStagedFile(File staged, String fileName, String mimeType) throws Exception {
         String safeName = (fileName == null || fileName.trim().isEmpty()) ? "LARYVAS-backup.zip" : fileName.trim();
         String safeMime = (mimeType == null || mimeType.trim().isEmpty()) ? "application/zip" : mimeType.trim();
 
         if (!hasLegacyStoragePermission()) {
             boolean shouldRequest = false;
             synchronized (this) {
+                deleteQuietly(pendingTempFile);
+                pendingTempFile = staged;
                 pendingFileName = safeName;
                 pendingMimeType = safeMime;
-                pendingBytes = data;
                 if (!awaitingPermissionResult) {
                     awaitingPermissionResult = true;
                     shouldRequest = true;
@@ -218,38 +244,62 @@ public class MainActivity extends Activity {
             return false;
         }
 
-        writeBytesNow(safeName, safeMime, data);
-        return true;
+        try {
+            copyFileToDownloads(staged, safeName, safeMime);
+            return true;
+        } finally {
+            deleteQuietly(staged);
+        }
+    }
+
+    private synchronized void closeAndResetStaging() {
+        if (streamingZipOut != null) {
+            try { streamingZipOut.close(); } catch (Throwable ignored) {}
+            streamingZipOut = null;
+        }
+        if (stagingOut != null) {
+            try { stagingOut.close(); } catch (Throwable ignored) {}
+            stagingOut = null;
+        }
+        deleteQuietly(stagingFile);
+        stagingFile = null;
+        stagingFileName = null;
+        stagingMimeType = null;
+        stagingByteCount = 0L;
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == STORAGE_PERMISSION_REQUEST) {
+            File tempFile;
             String fName;
             String mType;
-            byte[] bData;
             synchronized (this) {
+                tempFile = pendingTempFile;
                 fName = pendingFileName;
                 mType = pendingMimeType;
-                bData = pendingBytes;
+                pendingTempFile = null;
                 pendingFileName = null;
                 pendingMimeType = null;
-                pendingBytes = null;
                 awaitingPermissionResult = false;
             }
             if (grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                if (fName != null && bData != null) {
+                if (tempFile != null && fName != null) {
                     new Thread(() -> {
                         try {
-                            writeBytesNow(fName, mType != null ? mType : "application/zip", bData);
-                            finalizeSavedBackup(fName, bData.length);
+                            long len = tempFile.length();
+                            copyFileToDownloads(tempFile, fName, mType != null ? mType : "application/zip");
+                            finalizeSavedBackup(fName, len);
                         } catch (Throwable t) {
                             notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                        } finally {
+                            deleteQuietly(tempFile);
                         }
                     }).start();
                 }
             } else {
+                deleteQuietly(tempFile);
                 notifyBackupError("Permissão de armazenamento negada.");
             }
         }
@@ -262,12 +312,96 @@ public class MainActivity extends Activity {
                 Base64.encodeToString(json.getBytes(java.nio.charset.StandardCharsets.UTF_8), Base64.NO_WRAP));
         }
 
+        // Geração progressiva: o JSON é escrito diretamente dentro do ZIP temporário.
+        @JavascriptInterface
+        public void beginStreamingZip(String fileName) {
+            synchronized (MainActivity.this) {
+                closeAndResetStaging();
+                try {
+                    File cacheDir = getCacheDir();
+                    if (!cacheDir.exists()) cacheDir.mkdirs();
+                    stagingFile = File.createTempFile("laryvas_zip_", ".tmp", cacheDir);
+                    stagingFileName = (fileName == null || fileName.trim().isEmpty()) ? "LARYVAS-backup.zip" : fileName.trim();
+                    stagingMimeType = "application/zip";
+                    stagingByteCount = 0L;
+                    streamingZipOut = new ZipOutputStream(new FileOutputStream(stagingFile));
+                    streamingZipOut.putNextEntry(new ZipEntry("backup.json"));
+                } catch (Throwable t) {
+                    closeAndResetStaging();
+                    notifyBackupError("Falha ao iniciar ZIP progressivo: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public void appendStreamingJson(String jsonChunk) {
+            try {
+                if (jsonChunk == null || jsonChunk.isEmpty()) return;
+                byte[] bytes = jsonChunk.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                synchronized (MainActivity.this) {
+                    if (streamingZipOut == null) throw new Exception("Gravação progressiva não foi iniciada.");
+                    streamingZipOut.write(bytes);
+                    stagingByteCount += bytes.length;
+                }
+            } catch (Throwable t) {
+                synchronized (MainActivity.this) { closeAndResetStaging(); }
+                notifyBackupError("Erro ao montar ZIP progressivo: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+            }
+        }
+
+        @JavascriptInterface
+        public void finishStreamingZip() {
+            new Thread(() -> {
+                File finishedFile;
+                String fName;
+                long totalBytes;
+                synchronized (MainActivity.this) {
+                    try {
+                        if (streamingZipOut != null) {
+                            streamingZipOut.closeEntry();
+                            streamingZipOut.close();
+                            streamingZipOut = null;
+                        }
+                    } catch (Throwable t) {
+                        closeAndResetStaging();
+                        notifyBackupError("Falha ao finalizar ZIP: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                        return;
+                    }
+                    finishedFile = stagingFile;
+                    fName = stagingFileName != null ? stagingFileName : "LARYVAS-backup.zip";
+                    totalBytes = stagingFile != null ? stagingFile.length() : stagingByteCount;
+                    stagingFile = null;
+                    stagingFileName = null;
+                    stagingMimeType = null;
+                    stagingByteCount = 0L;
+                }
+                if (finishedFile == null) { notifyBackupError("ZIP temporário não encontrado."); return; }
+                try {
+                    boolean saved = tryQueueOrSaveStagedFile(finishedFile, fName, "application/zip");
+                    if (saved) finalizeSavedBackup(fName, totalBytes);
+                } catch (Throwable t) {
+                    deleteQuietly(finishedFile);
+                    notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                }
+            }).start();
+        }
+
         @JavascriptInterface
         public void beginBackupFile(String fileName, String mimeType) {
             synchronized (MainActivity.this) {
-                streamingFileName = (fileName == null || fileName.trim().isEmpty()) ? "LARYVAS-backup.zip" : fileName.trim();
-                streamingMimeType = (mimeType == null || mimeType.trim().isEmpty()) ? "application/zip" : mimeType.trim();
-                streamingBuffer = new ByteArrayOutputStream(65536);
+                closeAndResetStaging();
+                try {
+                    File cacheDir = getCacheDir();
+                    if (!cacheDir.exists()) cacheDir.mkdirs();
+                    stagingFile = File.createTempFile("laryvas_bkp_", ".tmp", cacheDir);
+                    stagingOut = new FileOutputStream(stagingFile);
+                    stagingFileName = (fileName == null || fileName.trim().isEmpty()) ? "LARYVAS-backup.zip" : fileName.trim();
+                    stagingMimeType = (mimeType == null || mimeType.trim().isEmpty()) ? "application/zip" : mimeType.trim();
+                    stagingByteCount = 0L;
+                } catch (Throwable t) {
+                    closeAndResetStaging();
+                    notifyBackupError("Falha ao iniciar gravação temporária: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                }
             }
         }
 
@@ -277,37 +411,55 @@ public class MainActivity extends Activity {
                 if (base64Chunk == null || base64Chunk.isEmpty()) return;
                 byte[] decoded = Base64.decode(base64Chunk, Base64.DEFAULT);
                 synchronized (MainActivity.this) {
-                    if (streamingBuffer == null) {
-                        streamingBuffer = new ByteArrayOutputStream(65536);
+                    if (stagingOut == null) {
+                        File cacheDir = getCacheDir();
+                        if (!cacheDir.exists()) cacheDir.mkdirs();
+                        stagingFile = File.createTempFile("laryvas_bkp_", ".tmp", cacheDir);
+                        stagingOut = new FileOutputStream(stagingFile);
+                        if (stagingFileName == null) stagingFileName = "LARYVAS-backup.zip";
+                        if (stagingMimeType == null) stagingMimeType = "application/zip";
                     }
-                    streamingBuffer.write(decoded);
+                    stagingOut.write(decoded);
+                    stagingByteCount += decoded.length;
                 }
             } catch (Throwable t) {
-                synchronized (MainActivity.this) {
-                    streamingBuffer = null;
-                }
-                notifyBackupError("Erro ao receber parte do backup: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                closeAndResetStaging();
+                notifyBackupError("Erro ao gravar parte do backup: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
             }
         }
 
         @JavascriptInterface
         public void finishBackupFile() {
             new Thread(() -> {
-                byte[] fullBytes;
+                File finishedFile;
                 String fName;
                 String mType;
+                long totalBytes;
                 synchronized (MainActivity.this) {
-                    fullBytes = (streamingBuffer != null) ? streamingBuffer.toByteArray() : new byte[0];
-                    fName = (streamingFileName != null) ? streamingFileName : "LARYVAS-backup.zip";
-                    mType = (streamingMimeType != null) ? streamingMimeType : "application/zip";
-                    streamingBuffer = null;
-                    streamingFileName = null;
-                    streamingMimeType = null;
+                    if (stagingOut != null) {
+                        try {
+                            stagingOut.flush();
+                            stagingOut.close();
+                        } catch (Throwable ignored) {}
+                        stagingOut = null;
+                    }
+                    finishedFile = stagingFile;
+                    fName = (stagingFileName != null) ? stagingFileName : "LARYVAS-backup.zip";
+                    mType = (stagingMimeType != null) ? stagingMimeType : "application/zip";
+                    totalBytes = stagingByteCount;
+                    stagingFile = null;
+                    stagingFileName = null;
+                    stagingMimeType = null;
+                    stagingByteCount = 0L;
+                }
+                if (finishedFile == null) {
+                    notifyBackupError("Nenhum dado recebido para salvar o backup.");
+                    return;
                 }
                 try {
-                    boolean savedImmediately = tryQueueOrSaveBytesToDownloads(fName, mType, fullBytes);
+                    boolean savedImmediately = tryQueueOrSaveStagedFile(finishedFile, fName, mType);
                     if (savedImmediately) {
-                        finalizeSavedBackup(fName, fullBytes.length);
+                        finalizeSavedBackup(fName, totalBytes);
                     }
                 } catch (Throwable t) {
                     notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
@@ -318,13 +470,22 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void saveBackupFile(String fileName, String mimeType, String base64Data) {
             new Thread(() -> {
+                File temp = null;
                 try {
                     byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-                    boolean savedImmediately = tryQueueOrSaveBytesToDownloads(fileName, mimeType, bytes);
+                    File cacheDir = getCacheDir();
+                    if (!cacheDir.exists()) cacheDir.mkdirs();
+                    temp = File.createTempFile("laryvas_bkp_", ".tmp", cacheDir);
+                    try (FileOutputStream fos = new FileOutputStream(temp)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    boolean savedImmediately = tryQueueOrSaveStagedFile(temp, fileName, mimeType);
                     if (savedImmediately) {
                         finalizeSavedBackup(fileName, bytes.length);
                     }
                 } catch (Throwable t) {
+                    deleteQuietly(temp);
                     notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
                 }
             }).start();
