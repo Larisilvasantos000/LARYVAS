@@ -325,6 +325,8 @@ public class MainActivity extends Activity {
                     stagingMimeType = "application/zip";
                     stagingByteCount = 0L;
                     streamingZipOut = new ZipOutputStream(new FileOutputStream(stagingFile));
+                    // Capas Base64 já são dados pouco compressíveis; evita custo alto de CPU.
+                    streamingZipOut.setLevel(java.util.zip.Deflater.NO_COMPRESSION);
                     streamingZipOut.putNextEntry(new ZipEntry("backup.json"));
                 } catch (Throwable t) {
                     closeAndResetStaging();
