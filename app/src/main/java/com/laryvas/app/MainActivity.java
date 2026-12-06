@@ -39,6 +39,10 @@ public class MainActivity extends Activity {
     private byte[] pendingBytes = null;
     private boolean awaitingPermissionResult = false;
 
+    private ByteArrayOutputStream streamingBuffer = null;
+    private String streamingFileName = null;
+    private String streamingMimeType = null;
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -73,7 +77,7 @@ public class MainActivity extends Activity {
                 Intent intent = params.createIntent();
                 try {
                     startActivityForResult(intent, FILE_CHOOSER_REQUEST);
-                } catch (Exception e) {
+                } catch (Throwable t) {
                     fileCallback = null;
                     return false;
                 }
@@ -114,7 +118,7 @@ public class MainActivity extends Activity {
                 startActivity(viewIntent);
                 return true;
             }
-        } catch (Exception e) {
+        } catch (Throwable t) {
             Toast.makeText(this, "Não foi possível abrir o link externo.", Toast.LENGTH_SHORT).show();
             return true;
         }
@@ -211,7 +215,6 @@ public class MainActivity extends Activity {
                     STORAGE_PERMISSION_REQUEST
                 ));
             }
-            // Retorna false indicando que a gravação foi adiada até à resposta da permissão, sem emitir erro falso
             return false;
         }
 
@@ -241,8 +244,8 @@ public class MainActivity extends Activity {
                         try {
                             writeBytesNow(fName, mType != null ? mType : "application/zip", bData);
                             finalizeSavedBackup(fName, bData.length);
-                        } catch (Exception e) {
-                            notifyBackupError(e.getMessage());
+                        } catch (Throwable t) {
+                            notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
                         }
                     }).start();
                 }
@@ -260,6 +263,59 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void beginBackupFile(String fileName, String mimeType) {
+            synchronized (MainActivity.this) {
+                streamingFileName = (fileName == null || fileName.trim().isEmpty()) ? "LARYVAS-backup.zip" : fileName.trim();
+                streamingMimeType = (mimeType == null || mimeType.trim().isEmpty()) ? "application/zip" : mimeType.trim();
+                streamingBuffer = new ByteArrayOutputStream(65536);
+            }
+        }
+
+        @JavascriptInterface
+        public void appendBackupChunk(String base64Chunk) {
+            try {
+                if (base64Chunk == null || base64Chunk.isEmpty()) return;
+                byte[] decoded = Base64.decode(base64Chunk, Base64.DEFAULT);
+                synchronized (MainActivity.this) {
+                    if (streamingBuffer == null) {
+                        streamingBuffer = new ByteArrayOutputStream(65536);
+                    }
+                    streamingBuffer.write(decoded);
+                }
+            } catch (Throwable t) {
+                synchronized (MainActivity.this) {
+                    streamingBuffer = null;
+                }
+                notifyBackupError("Erro ao receber parte do backup: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+            }
+        }
+
+        @JavascriptInterface
+        public void finishBackupFile() {
+            new Thread(() -> {
+                byte[] fullBytes;
+                String fName;
+                String mType;
+                synchronized (MainActivity.this) {
+                    fullBytes = (streamingBuffer != null) ? streamingBuffer.toByteArray() : new byte[0];
+                    fName = (streamingFileName != null) ? streamingFileName : "LARYVAS-backup.zip";
+                    mType = (streamingMimeType != null) ? streamingMimeType : "application/zip";
+                    streamingBuffer = null;
+                    streamingFileName = null;
+                    streamingMimeType = null;
+                }
+                try {
+                    boolean savedImmediately = tryQueueOrSaveBytesToDownloads(fName, mType, fullBytes);
+                    if (savedImmediately) {
+                        finalizeSavedBackup(fName, fullBytes.length);
+                    }
+                } catch (Throwable t) {
+                    notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
         public void saveBackupFile(String fileName, String mimeType, String base64Data) {
             new Thread(() -> {
                 try {
@@ -268,8 +324,8 @@ public class MainActivity extends Activity {
                     if (savedImmediately) {
                         finalizeSavedBackup(fileName, bytes.length);
                     }
-                } catch (Exception e) {
-                    notifyBackupError(e.getMessage());
+                } catch (Throwable t) {
+                    notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
                 }
             }).start();
         }
@@ -299,8 +355,8 @@ public class MainActivity extends Activity {
                     }
                     String payload = entriesArr.toString();
                     notifyJs("window.__onNativeZipExtracted && window.__onNativeZipExtracted({ ok: true, entries: " + payload + " });");
-                } catch (Exception e) {
-                    final String errMsg = e.getMessage() != null ? e.getMessage() : "Falha ao ler ZIP";
+                } catch (Throwable t) {
+                    final String errMsg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
                     notifyJs("window.__onNativeZipExtracted && window.__onNativeZipExtracted({ ok: false, error: '" + escapeJsString(errMsg) + "' });");
                 }
             }).start();
