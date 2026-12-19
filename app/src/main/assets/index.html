@@ -2870,97 +2870,236 @@
       });
     }
 
+    const BACKUP_PART_TARGET_BYTES = 15 * 1024 * 1024; // ~15 MB por parte
+
+    function partitionObrasByByteSize(listaObras, targetBytes = BACKUP_PART_TARGET_BYTES) {
+      const encoder = new TextEncoder();
+      const origem = Array.isArray(listaObras) ? listaObras : [];
+      if (!origem.length) {
+        return [{ obras: [], oversized: false, estimatedBytes: 0 }];
+      }
+
+      const parts = [];
+      let currentObras = [];
+      let currentBytes = 0;
+      let currentOversized = false;
+
+      for (const obra of origem) {
+        const obraJson = JSON.stringify(obra);
+        const obraBytes = encoder.encode(obraJson).length;
+        const isOversized = obraBytes >= targetBytes;
+
+        if (isOversized) {
+          if (currentObras.length > 0) {
+            parts.push({ obras: currentObras, oversized: currentOversized, estimatedBytes: currentBytes });
+            currentObras = [];
+            currentBytes = 0;
+            currentOversized = false;
+          }
+          parts.push({ obras: [obra], oversized: true, estimatedBytes: obraBytes });
+          continue;
+        }
+
+        if (currentObras.length > 0 && (currentBytes + obraBytes) > targetBytes) {
+          parts.push({ obras: currentObras, oversized: currentOversized, estimatedBytes: currentBytes });
+          currentObras = [obra];
+          currentBytes = obraBytes;
+          currentOversized = false;
+        } else {
+          currentObras.push(obra);
+          currentBytes += obraBytes;
+        }
+      }
+
+      if (currentObras.length > 0) {
+        parts.push({ obras: currentObras, oversized: currentOversized, estimatedBytes: currentBytes });
+      }
+
+      return parts;
+    }
+
     async function exportSingleZipBackup({ listaObras, prefixoArquivo, filtro = null, updateLastBackup = false }) {
       const timestamp = new Date().toISOString();
       const dataIso = timestamp.slice(0, 10);
+      const horaIso = timestamp.slice(11, 19).replace(/:/g, "");
       const backupId = generateBackupId();
       const obrasOrigem = Array.isArray(listaObras) ? listaObras : [];
       const lixeiraSnapshot = filtro ? [] : (Array.isArray(lixeira) ? lixeira : []);
       const categoriasSnapshot = Array.isArray(categoriasCustom) ? categoriasCustom : [];
       const prefsSnapshot = buildSafePrefsSnapshot();
-      const horaIso = timestamp.slice(11, 19).replace(/:/g, "");
-      const zipFileName = `${prefixoArquivo}-${dataIso}-${horaIso}.zip`;
-      const manifestHeader = {
-        formato: filtro ? "LARYVAS_PARCIAL_ZIP" : "LARYVAS_BACKUP_ZIP",
-        versao: 7,
-        backupId,
-        data: dataIso,
-        criadoEm: timestamp,
-        ...(filtro ? { filtro } : {}),
-        resumo: { obras: obrasOrigem.length, categorias: categoriasSnapshot.length, lixeira: lixeiraSnapshot.length },
-        categoriasCustom: categoriasSnapshot,
-        prefs: prefsSnapshot,
-        lixeira: lixeiraSnapshot
-      };
 
-      // Android: serializa uma obra por vez e grava o JSON diretamente no ZIP nativo.
-      if (window.Android &&
-          typeof window.Android.beginStreamingZip === "function" &&
-          typeof window.Android.appendStreamingJson === "function" &&
-          typeof window.Android.finishStreamingZip === "function") {
-        await new Promise((resolve, reject) => {
-          let settled = false;
-          window.__onNativeBackupSaved = (res) => {
-            if (settled) return;
-            settled = true;
-            window.__onNativeBackupSaved = null;
-            if (res && res.ok) resolve(res);
-            else reject(new Error((res && res.error) || "Falha ao salvar ZIP no Android."));
+      const hasStreamingAndroid = Boolean(
+        window.Android &&
+        typeof window.Android.beginStreamingZip === "function" &&
+        typeof window.Android.appendStreamingJson === "function" &&
+        typeof window.Android.finishStreamingZip === "function"
+      );
+
+      if (hasStreamingAndroid) {
+        const partitions = partitionObrasByByteSize(obrasOrigem, BACKUP_PART_TARGET_BYTES);
+        const totalPartes = partitions.length;
+        const isChunked = totalPartes > 1 || partitions.some(p => p.oversized);
+        const formatoBase = filtro
+          ? (isChunked ? "LARYVAS_PARCIAL_CHUNKS_ZIP" : "LARYVAS_PARCIAL_ZIP")
+          : (isChunked ? "LARYVAS_BACKUP_CHUNKS_ZIP" : "LARYVAS_BACKUP_ZIP");
+
+        const savedFiles = [];
+        const oversizedParts = [];
+
+        for (let pIdx = 0; pIdx < totalPartes; pIdx++) {
+          const partNum = pIdx + 1;
+          const partInfo = partitions[pIdx];
+          const isFirstPart = partNum === 1;
+          const zipFileName = isChunked
+            ? `${prefixoArquivo}-parte-${partNum}-de-${totalPartes}-${dataIso}-${horaIso}.zip`
+            : `${prefixoArquivo}-${dataIso}-${horaIso}.zip`;
+
+          if (partInfo.oversized) oversizedParts.push(partNum);
+
+          const manifestHeader = {
+            formato: formatoBase,
+            versao: 8,
+            backupId,
+            parte: partNum,
+            totalPartes,
+            isPrimeiraParte: isFirstPart,
+            obraGiganteIsolada: Boolean(partInfo.oversized),
+            data: dataIso,
+            criadoEm: timestamp,
+            ...(filtro ? { filtro } : {}),
+            resumo: {
+              obras: partInfo.obras.length,
+              categorias: isFirstPart ? categoriasSnapshot.length : 0,
+              lixeira: isFirstPart ? lixeiraSnapshot.length : 0
+            },
+            categoriasCustom: isFirstPart ? categoriasSnapshot : [],
+            prefs: isFirstPart ? prefsSnapshot : null,
+            lixeira: isFirstPart ? lixeiraSnapshot : []
           };
-          try {
-            window.Android.beginStreamingZip(zipFileName);
-            const header = JSON.stringify(manifestHeader);
-            window.Android.appendStreamingJson(header.slice(0, -1) + ',"obras":[');
-            (async () => {
-              try {
-                for (let i = 0; i < obrasOrigem.length; i++) {
-                  const obraJson = (i ? "," : "") + JSON.stringify(obrasOrigem[i]);
-                  // Limita cada chamada pela ponte Android a aproximadamente 64 KB.
-                  // Evita cortar pares substitutos UTF-16 no meio de um caractere.
-                  const chunkChars = 64 * 1024;
-                  for (let offset = 0; offset < obraJson.length; ) {
-                    let end = Math.min(offset + chunkChars, obraJson.length);
-                    if (end < obraJson.length) {
-                      const last = obraJson.charCodeAt(end - 1);
-                      const next = obraJson.charCodeAt(end);
-                      if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end--;
-                    }
-                    window.Android.appendStreamingJson(obraJson.slice(offset, end));
-                    offset = end;
-                    await new Promise(r => setTimeout(r, 0));
-                  }
-                  if (i % 10 === 9) await new Promise(r => setTimeout(r, 0));
-                }
-                window.Android.appendStreamingJson("]}");
-                window.Android.finishStreamingZip();
-              } catch (err) {
-                window.__onNativeBackupSaved = null;
+
+          showToast(`Gerando parte ${partNum} de ${totalPartes}...`);
+
+          await new Promise((resolve, reject) => {
+            let settled = false;
+            let aborted = false;
+            let nativeErrorMsg = "";
+
+            const failPart = (errOrMsg) => {
+              if (settled) return;
+              aborted = true;
+              settled = true;
+              window.__onNativeBackupSaved = null;
+              const msg = typeof errOrMsg === "string"
+                ? errOrMsg
+                : ((errOrMsg && errOrMsg.message) || `Falha ao salvar parte ${partNum} no Android.`);
+              reject(new Error(msg));
+            };
+
+            window.__onNativeBackupSaved = (res) => {
+              window.__onNativeBackupSaved = null;
+              if (res && res.ok) {
+                if (aborted || settled) return;
                 settled = true;
-                reject(err);
+                resolve(res);
+              } else {
+                nativeErrorMsg = (res && res.error) || `Falha ao salvar parte ${partNum} no Android.`;
+                failPart(nativeErrorMsg);
               }
-            })();
-          } catch (err) {
-            window.__onNativeBackupSaved = null;
-            reject(err);
+            };
+
+            const callBridgeBool = (fnName, arg) => {
+              if (aborted || settled) return false;
+              const ret = window.Android[fnName](arg);
+              if (ret === false) {
+                failPart(nativeErrorMsg || `Falha em ${fnName} na parte ${partNum}.`);
+                return false;
+              }
+              return true;
+            };
+
+            try {
+              if (!callBridgeBool("beginStreamingZip", zipFileName)) return;
+              const header = JSON.stringify(manifestHeader);
+              if (!callBridgeBool("appendStreamingJson", header.slice(0, -1) + ',"obras":[')) return;
+
+              (async () => {
+                try {
+                  for (let i = 0; i < partInfo.obras.length; i++) {
+                    if (aborted || settled) return;
+                    const obraJson = (i ? "," : "") + JSON.stringify(partInfo.obras[i]);
+                    const chunkChars = 64 * 1024;
+                    for (let offset = 0; offset < obraJson.length; ) {
+                      if (aborted || settled) return;
+                      let end = Math.min(offset + chunkChars, obraJson.length);
+                      if (end < obraJson.length) {
+                        const last = obraJson.charCodeAt(end - 1);
+                        const next = obraJson.charCodeAt(end);
+                        if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end--;
+                      }
+                      if (!callBridgeBool("appendStreamingJson", obraJson.slice(offset, end))) return;
+                      offset = end;
+                      await new Promise(r => setTimeout(r, 0));
+                    }
+                    if (i % 10 === 9) await new Promise(r => setTimeout(r, 0));
+                  }
+                  if (aborted || settled) return;
+                  if (!callBridgeBool("appendStreamingJson", "]}")) return;
+                  if (aborted || settled) return;
+                  window.Android.finishStreamingZip();
+                } catch (err) {
+                  failPart(err);
+                }
+              })();
+            } catch (err) {
+              failPart(err);
+            }
+          });
+
+          savedFiles.push(zipFileName);
+          if (pIdx < totalPartes - 1) {
+            await new Promise(r => setTimeout(r, 120));
           }
-        });
+        }
 
         if (updateLastBackup) {
           prefs.lastBackupAt = timestamp;
           await persistAll();
           renderBackupBanner();
         }
+
         return {
-          zipFileName,
+          zipFileName: savedFiles[0] || `${prefixoArquivo}-${dataIso}-${horaIso}.zip`,
+          savedFiles,
           deliveryMode: "android-downloads",
-          totalPartes: 1,
-          oversizedParts: [],
-          resumo: { obras: obrasOrigem.length, categorias: categoriasSnapshot.length, lixeira: lixeiraSnapshot.length, kbSize: 0 }
+          totalPartes,
+          oversizedParts,
+          resumo: {
+            obras: obrasOrigem.length,
+            categorias: categoriasSnapshot.length,
+            lixeira: lixeiraSnapshot.length,
+            kbSize: 0
+          }
         };
       }
 
-      // Fallback para navegador/Capacitor: mantém o método anterior.
-      const manifestObj = { ...manifestHeader, obras: obrasOrigem };
+      // Fallback para navegador/Capacitor: ZIP único
+      const zipFileName = `${prefixoArquivo}-${dataIso}-${horaIso}.zip`;
+      const manifestObj = {
+        formato: filtro ? "LARYVAS_PARCIAL_ZIP" : "LARYVAS_BACKUP_ZIP",
+        versao: 8,
+        backupId,
+        parte: 1,
+        totalPartes: 1,
+        isPrimeiraParte: true,
+        data: dataIso,
+        criadoEm: timestamp,
+        ...(filtro ? { filtro } : {}),
+        resumo: { obras: obrasOrigem.length, categorias: categoriasSnapshot.length, lixeira: lixeiraSnapshot.length },
+        categoriasCustom: categoriasSnapshot,
+        prefs: prefsSnapshot,
+        lixeira: lixeiraSnapshot,
+        obras: obrasOrigem
+      };
       const encoder = new TextEncoder();
       const jsonBytes = encoder.encode(JSON.stringify(manifestObj));
       const zipBytes = buildZipUint8Array([{ name: "backup.json", data: jsonBytes }]);
@@ -2985,7 +3124,7 @@
       }
       if (updateLastBackup) { prefs.lastBackupAt = timestamp; await persistAll(); renderBackupBanner(); }
       const kbSize = Math.max(1, Math.round(zipBytes.length / 1024));
-      return { zipFileName, deliveryMode, totalPartes: 1, oversizedParts: [], resumo: { obras: obrasOrigem.length, categorias: categoriasSnapshot.length, lixeira: lixeiraSnapshot.length, kbSize } };
+      return { zipFileName, savedFiles: [zipFileName], deliveryMode, totalPartes: 1, oversizedParts: [], resumo: { obras: obrasOrigem.length, categorias: categoriasSnapshot.length, lixeira: lixeiraSnapshot.length, kbSize } };
     }
 
     async function downloadJsonString(jsonText, filename) {
@@ -3155,14 +3294,14 @@
         totalPartes: validTotalPartes,
         hasInvalidTotalPartesField: hasTotalPartesField && validTotalPartes === null,
         isPrimeiraParte: Boolean(parsed.isPrimeiraParte) || validParte === 1,
-        // ZIPs atuais contêm o backup inteiro em um único backup.json.
-        // Apesar de terem backupId, não são backups divididos em partes.
-        isChunkedFormat: Boolean(!isSingleZipBackup && (
-          parsed.backupId ||
-          hasTotalPartesField ||
-          parsed.parte !== undefined ||
-          String(parsed.formato || "").includes("CHUNKS")
-        )),
+        // Reconhece backups divididos em partes (ZIP ou JSON legado), mantendo compatibilidade com ZIP único.
+        isChunkedFormat: Boolean(
+          String(parsed.formato || "").includes("CHUNKS") ||
+          (!isSingleZipBackup && (
+            Boolean(parsed.backupId && hasTotalPartesField) ||
+            (parsed.parte !== undefined && validTotalPartes !== null && validTotalPartes > 1)
+          ))
+        ),
         obras: obrasNormalizadas,
         lixeira: lixeiraNormalizada,
         hasCategoriasField,
@@ -3591,7 +3730,9 @@
         });
         const r = res.resumo;
         showToast(
-          `Backup concluído (${res.zipFileName} • ${r.kbSize} KB): ${r.obras} obra(s), ${r.categorias} categoria(s) e ${r.lixeira} na lixeira.`
+          res.totalPartes > 1
+            ? `Backup concluído em ${res.totalPartes} parte(s) (~15 MB): ${r.obras} obra(s), ${r.categorias} categoria(s) e ${r.lixeira} na lixeira.`
+            : `Backup concluído (${res.zipFileName}${r.kbSize ? ` • ${r.kbSize} KB` : ""}): ${r.obras} obra(s), ${r.categorias} categoria(s) e ${r.lixeira} na lixeira.`
         );
       } catch (err) {
         console.error(err);
