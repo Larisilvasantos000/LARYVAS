@@ -314,7 +314,7 @@ public class MainActivity extends Activity {
 
         // Geração progressiva: o JSON é escrito diretamente dentro do ZIP temporário.
         @JavascriptInterface
-        public void beginStreamingZip(String fileName) {
+        public boolean beginStreamingZip(String fileName) {
             synchronized (MainActivity.this) {
                 closeAndResetStaging();
                 try {
@@ -328,26 +328,34 @@ public class MainActivity extends Activity {
                     // Capas Base64 já são comprimidas; STORE reduz CPU e evita buffer de compressão.
                     streamingZipOut.setLevel(java.util.zip.Deflater.NO_COMPRESSION);
                     streamingZipOut.putNextEntry(new ZipEntry("backup.json"));
+                    return true;
                 } catch (Throwable t) {
                     closeAndResetStaging();
                     notifyBackupError("Falha ao iniciar ZIP progressivo: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                    return false;
                 }
             }
         }
 
         @JavascriptInterface
-        public void appendStreamingJson(String jsonChunk) {
+        public boolean appendStreamingJson(String jsonChunk) {
             try {
-                if (jsonChunk == null || jsonChunk.isEmpty()) return;
+                if (jsonChunk == null || jsonChunk.isEmpty()) {
+                    synchronized (MainActivity.this) {
+                        return streamingZipOut != null;
+                    }
+                }
                 byte[] bytes = jsonChunk.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 synchronized (MainActivity.this) {
                     if (streamingZipOut == null) throw new Exception("Gravação progressiva não foi iniciada.");
                     streamingZipOut.write(bytes);
                     stagingByteCount += bytes.length;
+                    return true;
                 }
             } catch (Throwable t) {
                 synchronized (MainActivity.this) { closeAndResetStaging(); }
                 notifyBackupError("Erro ao montar ZIP progressivo: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                return false;
             }
         }
 
@@ -361,6 +369,7 @@ public class MainActivity extends Activity {
                     try {
                         if (streamingZipOut != null) {
                             streamingZipOut.closeEntry();
+                            streamingZipOut.finish();
                             streamingZipOut.close();
                             streamingZipOut = null;
                         }
@@ -371,7 +380,7 @@ public class MainActivity extends Activity {
                     }
                     finishedFile = stagingFile;
                     fName = stagingFileName != null ? stagingFileName : "LARYVAS-backup.zip";
-                    totalBytes = stagingFile != null ? stagingFile.length() : stagingByteCount;
+                    totalBytes = (finishedFile != null && finishedFile.exists()) ? finishedFile.length() : stagingByteCount;
                     stagingFile = null;
                     stagingFileName = null;
                     stagingMimeType = null;
