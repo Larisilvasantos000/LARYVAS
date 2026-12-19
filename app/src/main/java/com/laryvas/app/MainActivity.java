@@ -64,14 +64,12 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                return handleExternalUri(uri);
+                return handleExternalUri(request.getUrl());
             }
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url == null) return false;
-                return handleExternalUri(Uri.parse(url));
+                return url != null && handleExternalUri(Uri.parse(url));
             }
         });
 
@@ -80,11 +78,19 @@ public class MainActivity extends Activity {
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = callback;
+
                 Intent intent = params.createIntent();
+                if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                }
+
                 try {
                     startActivityForResult(intent, FILE_CHOOSER_REQUEST);
                 } catch (Throwable t) {
+                    fileCallback.onReceiveValue(null);
                     fileCallback = null;
+                    Toast.makeText(MainActivity.this,
+                        "Não foi possível abrir o seletor de arquivos.", Toast.LENGTH_LONG).show();
                     return false;
                 }
                 return true;
@@ -96,9 +102,7 @@ public class MainActivity extends Activity {
     private boolean handleExternalUri(Uri uri) {
         if (uri == null) return false;
         String url = uri.toString();
-        if (url.startsWith("file://")) {
-            return false;
-        }
+        if (url.startsWith("file://")) return false;
         try {
             if (url.startsWith("intent://")) {
                 Intent intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
@@ -111,8 +115,7 @@ public class MainActivity extends Activity {
                     }
                     String fallbackUrl = intent.getStringExtra("browser_fallback_url");
                     if (fallbackUrl != null && !fallbackUrl.isEmpty()) {
-                        Intent fallbackIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl));
-                        startActivity(fallbackIntent);
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl)));
                         return true;
                     }
                 }
@@ -120,8 +123,7 @@ public class MainActivity extends Activity {
                 return true;
             }
             if (url.startsWith("http://") || url.startsWith("https://")) {
-                Intent viewIntent = new Intent(Intent.ACTION_VIEW, uri);
-                startActivity(viewIntent);
+                startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 return true;
             }
         } catch (Throwable t) {
@@ -133,32 +135,23 @@ public class MainActivity extends Activity {
 
     private void notifyJs(final String jsExpression) {
         runOnUiThread(() -> {
-            if (webView != null) {
-                webView.evaluateJavascript(jsExpression, null);
-            }
+            if (webView != null) webView.evaluateJavascript(jsExpression, null);
         });
     }
 
     private String escapeJsString(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("'", "\\'")
-                .replace("\n", "\\n")
-                .replace("\r", "");
+        return s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("'", "\\'").replace("\n", "\\n").replace("\r", "");
     }
 
     private boolean hasLegacyStoragePermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return true;
-        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return true;
         return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void copyFileToDownloads(File srcFile, String safeName, String safeMime) throws Exception {
-        if (srcFile == null || !srcFile.exists()) {
-            throw new Exception("Arquivo temporário de backup não encontrado.");
-        }
+        if (srcFile == null || !srcFile.exists()) throw new Exception("Arquivo temporário de backup não encontrado.");
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentValues values = new ContentValues();
             values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
@@ -171,24 +164,19 @@ public class MainActivity extends Activity {
                 if (out == null) throw new Exception("Não foi possível abrir o fluxo de escrita.");
                 byte[] buf = new byte[16384];
                 int len;
-                while ((len = in.read(buf)) > 0) {
-                    out.write(buf, 0, len);
-                }
+                while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
                 out.flush();
             }
         } else {
             File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            if (!downloadsDir.exists() && !downloadsDir.mkdirs()) {
+            if (!downloadsDir.exists() && !downloadsDir.mkdirs())
                 throw new Exception("Não foi possível acessar a pasta Downloads.");
-            }
             File outFile = new File(downloadsDir, safeName);
             try (InputStream in = new FileInputStream(srcFile);
                  FileOutputStream fos = new FileOutputStream(outFile)) {
                 byte[] buf = new byte[16384];
                 int len;
-                while ((len = in.read(buf)) > 0) {
-                    fos.write(buf, 0, len);
-                }
+                while ((len = in.read(buf)) > 0) fos.write(buf, 0, len);
                 fos.flush();
             }
         }
@@ -201,28 +189,23 @@ public class MainActivity extends Activity {
     }
 
     private void finalizeSavedBackup(String fileName, long byteLen) {
-        runOnUiThread(() -> Toast.makeText(
-            MainActivity.this,
-            "Backup salvo em Downloads: " + fileName,
-            Toast.LENGTH_LONG
-        ).show());
-        notifyJs("window.__onNativeBackupSaved && window.__onNativeBackupSaved({ ok: true, fileName: '" + escapeJsString(fileName) + "', bytes: " + byteLen + " });");
+        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+            "Backup salvo em Downloads: " + fileName, Toast.LENGTH_LONG).show());
+        notifyJs("window.__onNativeBackupSaved && window.__onNativeBackupSaved({ ok: true, fileName: '" +
+            escapeJsString(fileName) + "', bytes: " + byteLen + " });");
     }
 
     private void notifyBackupError(String errMsg) {
         final String safeMsg = (errMsg == null || errMsg.trim().isEmpty()) ? "Falha ao salvar backup" : errMsg;
-        runOnUiThread(() -> Toast.makeText(
-            MainActivity.this,
-            "Falha ao salvar backup: " + safeMsg,
-            Toast.LENGTH_LONG
-        ).show());
-        notifyJs("window.__onNativeBackupSaved && window.__onNativeBackupSaved({ ok: false, error: '" + escapeJsString(safeMsg) + "' });");
+        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+            "Falha ao salvar backup: " + safeMsg, Toast.LENGTH_LONG).show());
+        notifyJs("window.__onNativeBackupSaved && window.__onNativeBackupSaved({ ok: false, error: '" +
+            escapeJsString(safeMsg) + "' });");
     }
 
     private boolean tryQueueOrSaveStagedFile(File staged, String fileName, String mimeType) throws Exception {
         String safeName = (fileName == null || fileName.trim().isEmpty()) ? "LARYVAS-backup.zip" : fileName.trim();
         String safeMime = (mimeType == null || mimeType.trim().isEmpty()) ? "application/zip" : mimeType.trim();
-
         if (!hasLegacyStoragePermission()) {
             boolean shouldRequest = false;
             synchronized (this) {
@@ -235,15 +218,10 @@ public class MainActivity extends Activity {
                     shouldRequest = true;
                 }
             }
-            if (shouldRequest) {
-                runOnUiThread(() -> requestPermissions(
-                    new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
-                    STORAGE_PERMISSION_REQUEST
-                ));
-            }
+            if (shouldRequest) runOnUiThread(() -> requestPermissions(
+                new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, STORAGE_PERMISSION_REQUEST));
             return false;
         }
-
         try {
             copyFileToDownloads(staged, safeName, safeMime);
             return true;
@@ -284,7 +262,8 @@ public class MainActivity extends Activity {
                 pendingMimeType = null;
                 awaitingPermissionResult = false;
             }
-            if (grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (grantResults != null && grantResults.length > 0 &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 if (tempFile != null && fName != null) {
                     new Thread(() -> {
                         try {
@@ -312,7 +291,6 @@ public class MainActivity extends Activity {
                 Base64.encodeToString(json.getBytes(java.nio.charset.StandardCharsets.UTF_8), Base64.NO_WRAP));
         }
 
-        // Geração progressiva: o JSON é escrito diretamente dentro do ZIP temporário.
         @JavascriptInterface
         public boolean beginStreamingZip(String fileName) {
             synchronized (MainActivity.this) {
@@ -325,13 +303,13 @@ public class MainActivity extends Activity {
                     stagingMimeType = "application/zip";
                     stagingByteCount = 0L;
                     streamingZipOut = new ZipOutputStream(new FileOutputStream(stagingFile));
-                    // Capas Base64 já são comprimidas; STORE reduz CPU e evita buffer de compressão.
                     streamingZipOut.setLevel(java.util.zip.Deflater.NO_COMPRESSION);
                     streamingZipOut.putNextEntry(new ZipEntry("backup.json"));
                     return true;
                 } catch (Throwable t) {
                     closeAndResetStaging();
-                    notifyBackupError("Falha ao iniciar ZIP progressivo: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                    notifyBackupError("Falha ao iniciar ZIP progressivo: " +
+                        (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
                     return false;
                 }
             }
@@ -341,9 +319,7 @@ public class MainActivity extends Activity {
         public boolean appendStreamingJson(String jsonChunk) {
             try {
                 if (jsonChunk == null || jsonChunk.isEmpty()) {
-                    synchronized (MainActivity.this) {
-                        return streamingZipOut != null;
-                    }
+                    synchronized (MainActivity.this) { return streamingZipOut != null; }
                 }
                 byte[] bytes = jsonChunk.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 synchronized (MainActivity.this) {
@@ -354,7 +330,8 @@ public class MainActivity extends Activity {
                 }
             } catch (Throwable t) {
                 synchronized (MainActivity.this) { closeAndResetStaging(); }
-                notifyBackupError("Erro ao montar ZIP progressivo: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                notifyBackupError("Erro ao montar ZIP progressivo: " +
+                    (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
                 return false;
             }
         }
@@ -375,7 +352,8 @@ public class MainActivity extends Activity {
                         }
                     } catch (Throwable t) {
                         closeAndResetStaging();
-                        notifyBackupError("Falha ao finalizar ZIP: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                        notifyBackupError("Falha ao finalizar ZIP: " +
+                            (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
                         return;
                     }
                     finishedFile = stagingFile;
@@ -411,7 +389,8 @@ public class MainActivity extends Activity {
                     stagingByteCount = 0L;
                 } catch (Throwable t) {
                     closeAndResetStaging();
-                    notifyBackupError("Falha ao iniciar gravação temporária: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                    notifyBackupError("Falha ao iniciar gravação temporária: " +
+                        (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
                 }
             }
         }
@@ -435,7 +414,8 @@ public class MainActivity extends Activity {
                 }
             } catch (Throwable t) {
                 closeAndResetStaging();
-                notifyBackupError("Erro ao gravar parte do backup: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                notifyBackupError("Erro ao gravar parte do backup: " +
+                    (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
             }
         }
 
@@ -448,15 +428,12 @@ public class MainActivity extends Activity {
                 long totalBytes;
                 synchronized (MainActivity.this) {
                     if (stagingOut != null) {
-                        try {
-                            stagingOut.flush();
-                            stagingOut.close();
-                        } catch (Throwable ignored) {}
+                        try { stagingOut.flush(); stagingOut.close(); } catch (Throwable ignored) {}
                         stagingOut = null;
                     }
                     finishedFile = stagingFile;
-                    fName = (stagingFileName != null) ? stagingFileName : "LARYVAS-backup.zip";
-                    mType = (stagingMimeType != null) ? stagingMimeType : "application/zip";
+                    fName = stagingFileName != null ? stagingFileName : "LARYVAS-backup.zip";
+                    mType = stagingMimeType != null ? stagingMimeType : "application/zip";
                     totalBytes = stagingByteCount;
                     stagingFile = null;
                     stagingFileName = null;
@@ -469,9 +446,7 @@ public class MainActivity extends Activity {
                 }
                 try {
                     boolean savedImmediately = tryQueueOrSaveStagedFile(finishedFile, fName, mType);
-                    if (savedImmediately) {
-                        finalizeSavedBackup(fName, totalBytes);
-                    }
+                    if (savedImmediately) finalizeSavedBackup(fName, totalBytes);
                 } catch (Throwable t) {
                     notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
                 }
@@ -492,9 +467,7 @@ public class MainActivity extends Activity {
                         fos.flush();
                     }
                     boolean savedImmediately = tryQueueOrSaveStagedFile(temp, fileName, mimeType);
-                    if (savedImmediately) {
-                        finalizeSavedBackup(fileName, bytes.length);
-                    }
+                    if (savedImmediately) finalizeSavedBackup(fileName, bytes.length);
                 } catch (Throwable t) {
                     deleteQuietly(temp);
                     notifyBackupError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
@@ -515,9 +488,7 @@ public class MainActivity extends Activity {
                             if (entry.isDirectory()) continue;
                             ByteArrayOutputStream baos = new ByteArrayOutputStream();
                             int len;
-                            while ((len = zis.read(buf)) > 0) {
-                                baos.write(buf, 0, len);
-                            }
+                            while ((len = zis.read(buf)) > 0) baos.write(buf, 0, len);
                             org.json.JSONObject obj = new org.json.JSONObject();
                             obj.put("name", entry.getName());
                             obj.put("base64", Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP));
@@ -525,11 +496,12 @@ public class MainActivity extends Activity {
                             zis.closeEntry();
                         }
                     }
-                    String payload = entriesArr.toString();
-                    notifyJs("window.__onNativeZipExtracted && window.__onNativeZipExtracted({ ok: true, entries: " + payload + " });");
+                    notifyJs("window.__onNativeZipExtracted && window.__onNativeZipExtracted({ ok: true, entries: " +
+                        entriesArr.toString() + " });");
                 } catch (Throwable t) {
-                    final String errMsg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-                    notifyJs("window.__onNativeZipExtracted && window.__onNativeZipExtracted({ ok: false, error: '" + escapeJsString(errMsg) + "' });");
+                    String errMsg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    notifyJs("window.__onNativeZipExtracted && window.__onNativeZipExtracted({ ok: false, error: '" +
+                        escapeJsString(errMsg) + "' });");
                 }
             }).start();
         }
@@ -539,7 +511,18 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == FILE_CHOOSER_REQUEST && fileCallback != null) {
-            Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    int count = data.getClipData().getItemCount();
+                    results = new Uri[count];
+                    for (int i = 0; i < count; i++) {
+                        results[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[]{data.getData()};
+                }
+            }
             fileCallback.onReceiveValue(results);
             fileCallback = null;
         }
