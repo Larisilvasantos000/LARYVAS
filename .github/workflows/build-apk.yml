@@ -1,3 +1,4 @@
+
 name: Build LARYVAS APK
 
 on:
@@ -12,11 +13,8 @@ jobs:
     steps:
       - name: Baixar código do repositório
         uses: actions/checkout@v4
-
-      - name: Configurar Node.js
-        uses: actions/setup-node@v4
         with:
-          node-version: 20
+          ref: Apk-v8
 
       - name: Configurar Java 21
         uses: actions/setup-java@v4
@@ -24,31 +22,30 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Instalar dependências do Capacitor
-        run: npm install
+      - name: Configurar Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
-      - name: Criar pasta android se ainda não existir
+      - name: Atualizar HTML da biblioteca nos assets Android
         run: |
-          if [ ! -d "android" ]; then
-            npx cap add android
-          fi
+          test -s www/index.html
+          mkdir -p app/src/main/assets
+          cp www/index.html app/src/main/assets/index.html
 
-      - name: Gerar ícones nativos do Android a partir de icon.png
+      - name: Validar identificador do aplicativo
         run: |
-          if [ -f "icon.png" ]; then
-            npx --yes @capacitor/assets generate --android --assetPath . --iconBackgroundColor '#12071f' --iconBackgroundColorDark '#12071f'
-          fi
-
-      - name: Sincronizar arquivos web com o projeto Android
-        run: npx cap sync android
+          grep -q "applicationId 'com.laryvas.biblioteca'" app/build.gradle
+          grep -q 'android:name=".MainActivity"' app/src/main/AndroidManifest.xml
+          grep -q 'addJavascriptInterface(new AppBridge(), "Android")' app/src/main/java/com/laryvas/app/MainActivity.java
 
       - name: Compilar APK Debug
-        working-directory: android
-        run: ./gradlew assembleDebug
+        run: gradle --no-daemon assembleDebug
 
       - name: Enviar APK para Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: LARYVAS-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
           
